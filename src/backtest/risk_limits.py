@@ -60,7 +60,11 @@ _KNOWN_STRUCTURES = frozenset(
         "long_straddle",
         "short_straddle",
         "strangle",
+        # Single-expiry multi-leg (2-4 legs) served by MultiLegStructure.
+        "iron_fly",
         "iron_condor",
+        "broken_wing_butterfly",
+        "multi_leg",
         "calendar_spread",
     }
 )

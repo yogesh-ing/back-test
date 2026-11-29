@@ -54,6 +54,12 @@ entitlement:
     # ExitPlan): paper only until risk-reviewed — deliberately not in live.
     - strangle
     - short_straddle
+    # Single-expiry multi-leg (2-4 legs). The bought wings cap the loss, so
+    # these are the *defined-risk* members of the short-premium family: the
+    # ExitPlan declares max_loss_inr = wing width × lot size.
+    - iron_fly
+    - iron_condor
+    - broken_wing_butterfly
   live:
     - long_call
     - long_put

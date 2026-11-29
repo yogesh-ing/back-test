@@ -63,7 +63,6 @@ from backtest.options.selector import create_selector
 from backtest.options.structures import create_structure
 from backtest.options.synthetic_wiring import build_synthetic_quotes
 from backtest.strategy.intent import Direction, MarketView, TradeIntent
-from backtest.strategies.option_directional import DirectionalOptions
 
 #: Structures buildable in Phase A.  Everything else needs a chain shape
 #: that can hold both option types and more than one expiry.
@@ -566,7 +565,18 @@ class OptionBacktestDriver:
             # historical options backtests stay disabled in the API.
             allowed_structures=RESEARCH_STRUCTURES,
         )
-        self.strategy = strategy or DirectionalOptions(**dict(self.config.strategy_params))
+        if strategy is None:
+            # Lazy import on purpose: the historical default strategy was
+            # removed with the 2026-11-28 options-plugin cleanup, but the
+            # import sat at module scope, so *importing* the engine (and every
+            # API module that imports it) failed for callers that always pass
+            # their own strategy. Behaviour here is unchanged — the failure
+            # now happens at construction, and only for callers relying on the
+            # retired default.
+            from backtest.strategies.option_directional import DirectionalOptions
+
+            strategy = DirectionalOptions(**dict(self.config.strategy_params))
+        self.strategy = strategy
         self.expiry_manager = expiry_manager or ExpiryManager(
             self.broker,
             squareoff_minutes_before=self.config.squareoff_minutes_before,

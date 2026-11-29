@@ -38,7 +38,13 @@ RESEARCH_STRUCTURES: frozenset[str] = frozenset(
         "long_straddle",
         "short_straddle",
         "strangle",
+        # Single-expiry multi-leg (2-4 legs) served by MultiLegStructure.
+        # Defined risk by construction (bought wings), so the whitelist is the
+        # only check these need — leg count and side are the strategy's plan.
+        "iron_fly",
         "iron_condor",
+        "broken_wing_butterfly",
+        "multi_leg",
         "calendar_spread",
     }
 )
