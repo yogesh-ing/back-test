@@ -1,90 +1,105 @@
-"""Iron Condor (S5) — true 4-leg defined-risk options structure.
+"""IronCondor — 4-leg, defined-risk, single-expiry premium sale.
 
-Sells an OTM strangle (short OTM call + short OTM put) and buys further OTM
-wings (long OTM call + long OTM put) for defined risk. Range-bound, neutral
-view; paper bucket only until risk-reviewed.
+Sell an OTM strangle and buy a wing beyond each sold strike. The sold legs
+earn the credit; the bought wings cap the loss at ``wing_width_points`` per
+unit. This replaces the previous short-straddle *approximation*, which carried
+undefined tail risk behind a stop-loss.
 
-Spec:
-- Signal: IV_7DTE > RV_20D + 3 vol pts AND ADX < 20 AND VIX 15-30.
-- Structure: iron_condor (4 legs) — short OTM strangle + long OTM wings.
-  Short legs at wing_distance_pct OTM each side; long wings at
-  wing_distance_pct + wing_width_pct OTM each side.
-- SL: premium moves adverse stop_loss_points; TP: take_profit_points of credit;
-  time stop: min_days_to_expiry; EOD squareoff.
-- Regime: only LOW_VOL_RANGE or NORMAL_RANGE (VIX 15-30).
-- Kill: NIFTY moves > 300 pts; IV drops > 5 vol pts.
+Geometry is **parameterised**: strikes come from ``short_offset_points``
+(default 100 — sold OTM) and ``wing_width_points`` (default 300), declared in
+``opening_structure["legs"]`` at intent time. Nothing is hardcoded here or in
+the builder.
+
+Risk: defined. Worst case per unit is ``wing_width_points − credit``, capped by
+the ``max_loss_inr`` the ExitPlan declares (300 pts × 75 = ₹22,500 at the
+default geometry, inside the ₹25,000 per-trade ceiling).
 """
 
 from __future__ import annotations
 
-from backtest.alerts.types import AlertType
+from typing import Any
+
+from backtest.strategy import regime_gate
 from backtest.strategy.intent import Direction, MarketView
-from backtest.strategy.templates import StructureStrategy
+from backtest.strategy.short_strategy_base import ShortStrategyBase
+
+#: Default geometry. The wings are what cap the loss, so the declared
+#: ``max_loss_inr`` is the wing width × the largest lot the index carries here
+#: (75). Raising ``wing_width_points`` past 300 without raising this number
+#: (and the Layer-1 per-trade ceiling) would understate risk — the param's max
+#: is pinned to keep the two in step.
+DEFAULT_SHORT_OFFSET_POINTS = 100
+DEFAULT_WING_POINTS = 300
+MAX_WING_POINTS = 300
+DECLARED_MAX_LOSS_INR = float(DEFAULT_WING_POINTS * 75)
 
 
-class IronCondor(StructureStrategy):
-    """True 4-leg iron condor: sell OTM strangle, buy OTM wings."""
+class IronCondor(ShortStrategyBase):
+    """Sell an OTM strangle, buy both wings — defined-risk range premium."""
 
     name = "iron_condor"
     version = "2.0"
     author = "quant-options-engineer"
-    template = "structure"
     instrument_type = "options"
     eligible_instruments = ["NIFTY", "BANKNIFTY"]
 
+    #: Declared VIX band: the Risk Board flags this strategy when a regime
+    #: transition leaves the band. The pause itself arrives via on_alert.
+    regime_vix_range = (15.0, 30.0)
+
+    #: Entry-time level gate (see ``backtest.strategy.regime_gate``). The
+    #: intelligence layer only pauses on a regime *change*; this holds the
+    #: declared band at the moment of entry, which is when the risk is taken.
+    regime_gate_mode = "enforce"
+    block_trending_market = True
+    iv_rv_min_edge = 0.0
+    regime_require_data = False
+
     description = (
-        "Iron condor: sell OTM call + OTM put (same expiry), buy further OTM "
-        "wings for defined risk. Neutral, range-bound structure. Paper bucket."
+        "Iron condor: sells an out-of-the-money call and put and buys a wing "
+        "beyond each, one expiry. Defined risk, capped at the wing width; "
+        "earns theta in a range-bound market. Strikes are declared offsets "
+        "from ATM, not a hardcoded ladder."
     )
     description_sections = {
-        'overview': (
-            'Iron condor: simultaneously sell an OTM call and an OTM put, and '
-            'buy further OTM wings on both sides to cap risk. Defined-risk, '
-            'neutral volatility-selling structure — profits from time decay and '
-            'range-bound price action.'
+        "overview": (
+            "Four legs on one expiry: sold OTM call, sold OTM put, bought "
+            "further-OTM call wing, bought further-OTM put wing. Net credit at "
+            "entry; loss capped at the wing width by construction."
         ),
-        'regime': (
-            'Works best in calm, range-bound markets (LOW_VOL_RANGE / '
-            'NORMAL_RANGE, VIX 15-30). Struggles in trending or event-driven '
-            'markets where price runs through a short leg.'
+        "regime": (
+            "Wants a range-bound, theta-paying session. A trend that walks "
+            "through one sold strike loses on that side; the bought wing keeps "
+            "the loss finite. Best when implied vol is rich to realised."
         ),
-        'entry': (
-            'Entry fires when IV is elevated vs realised (IV_7DTE > RV_20D + 3 '
-            'vol pts), ADX < 20, and VIX in [15, 30]. Optional IV percentile '
-            'filter can suppress entries in unfavourable regimes.'
+        "entry": (
+            "NEUTRAL view — the structure is the signal, entered on the first "
+            "bar after deploy. The portfolio intelligence layer can pause new "
+            "entries on a VIX regime change, IV/RV dislocation, trend regime "
+            "or session-phase alert."
         ),
-        'construction': (
-            'Four legs, same weekly expiry: SELL OTM call, SELL OTM put, BUY '
-            'further OTM call wing, BUY further OTM put wing. Wing distance '
-            'and width are configurable as % of spot.'
+        "construction": (
+            "Four legs, one lot each: SELL (ATM + offset) CE, SELL (ATM − "
+            "offset) PE, BUY (ATM + offset + wing) CE, BUY (ATM − offset − "
+            "wing) PE. Offsets are parameters; the chain decides the actual "
+            "strikes, snapped outward when a strike is missing so a wing is "
+            "never tightened."
         ),
-        'exits_risk': (
-            'Fee-aware declared bracket: stop_loss_points / take_profit_points '
-            'in premium points (or rupee via exit_unit). Trailing stop tightens '
-            'as premium decays. EOD squareoff before close. Defined risk — max '
-            'loss is bounded by wing width minus net credit.'
+        "exits_risk": (
+            "Hard stop is structural: structure_capped=true with a declared "
+            "max_loss_inr of the wing width × lot size. Take profit at half "
+            "the collected credit. DTE square-off two days before expiry; "
+            "positional carry."
         ),
-        'parameters': (
-            "underlying=NIFTY; wing_distance_pct=1.0; wing_width_pct=2.0; "
-            "exit_unit='points'; stop_loss_points=15; take_profit_points=8; "
-            "trailing_stop_points=5; trailing_activation_points=3; "
-            "squareoff_minutes_before_close=30; min_days_to_expiry=2; "
-            "min_iv_percentile=0; max_iv_percentile=100; "
-            "min_iv_spread_over_rv=3.0; vix_min=15.0; vix_max=30.0;"
-            " adx_max=20.0; kill_nifty_move_pts=300; kill_iv_drop_vol_pts=5."
+        "parameters": (
+            "underlying=NIFTY; short_offset_points=100; wing_width_points=300; "
+            "snap_policy='outer'; alert_response='pause'."
         ),
     }
 
-    regime_vix_range = (15.0, 30.0)
-    subscribed_alerts = (
-        AlertType.PORTFOLIO_GAMMA_CRITICAL.value,
-        AlertType.VIX_REGIME_CHANGE.value,
-    )
-
     opening_structure = {
         "structure": "iron_condor",
-        "strike_selection": "fixed_distance",
-        "distance_pct": 1.0,
+        "strike_selection": "atm",
         "expiry_policy": "nearest",
     }
 
@@ -92,8 +107,10 @@ class IronCondor(StructureStrategy):
         "emits": [],
         "structures": {},
         "exit": {
-            "stop_loss_points": 15.0,
-            "take_profit_points": 8.0,
+            # The wings cap the loss, so the structure itself is the hard stop.
+            "structure_capped": True,
+            "max_loss_inr": DECLARED_MAX_LOSS_INR,
+            "take_profit_pct": 0.5,
             "signal_flip": False,
             "min_days_to_expiry": 2,
         },
@@ -107,96 +124,143 @@ class IronCondor(StructureStrategy):
 
     params = {
         "underlying": {
-            "default": "NIFTY", "type": "str", "label": "Underlying",
-            "tooltip": "Index (NIFTY / BANKNIFTY).",
+            "default": "NIFTY",
+            "type": "str",
+            "label": "Underlying",
+            "tooltip": "Index to trade the iron condor on (NIFTY / BANKNIFTY).",
         },
-        "wing_distance_pct": {
-            "default": 1.0, "type": "float", "min": 0.25, "max": 5.0,
-            "label": "Short Wing Distance (%)",
-            "tooltip": "OTM distance for the short call and short put, as % of spot.",
+        "short_offset_points": {
+            "default": DEFAULT_SHORT_OFFSET_POINTS,
+            "type": "int",
+            "min": 0,
+            "max": 200,
+            "label": "Short Offset (points from ATM)",
+            "tooltip": (
+                "Distance from ATM for the sold call/put. 0 turns the condor "
+                "into an ATM body (an iron fly)."
+            ),
         },
-        "wing_width_pct": {
-            "default": 1.0, "type": "float", "min": 0.25, "max": 5.0,
-            "label": "Long Wing Width (%)",
-            "tooltip": "Additional OTM distance for the long call and long put "
-            "wings, as % of spot.",
+        "wing_width_points": {
+            "default": DEFAULT_WING_POINTS,
+            "type": "int",
+            "min": 50,
+            "max": MAX_WING_POINTS,
+            "label": "Wing Width (points)",
+            "tooltip": (
+                "Distance from the sold strike to the bought wing. This is the "
+                "worst case per unit; raising it also raises max_loss_inr."
+            ),
         },
-        "exit_unit": {
-            "default": "points", "type": "str", "label": "Exit Unit",
-            "tooltip": "'points' = points of premium; 'rupee' = absolute ₹ per structure.",
+        "snap_policy": {
+            "default": "outer",
+            "type": "str",
+            "label": "Chain Gap Policy",
+            "tooltip": (
+                "'outer' keeps a wing at or beyond the declared width, 'inner' "
+                "stays inside it, 'nearest' ignores direction."
+            ),
         },
-        "stop_loss_points": {
-            "default": 15.0, "type": "float", "min": 1.0, "max": 500.0,
-            "label": "Stop Loss (pts)",
-            "tooltip": "Adverse move in pts of premium that closes the structure.",
+        "regime_gate_mode": {
+            "default": "enforce",
+            "type": "str",
+            "label": "Regime Gate Mode",
+            "tooltip": (
+                "Entry-time level gate: 'enforce' blocks new entries when the "
+                "regime level is outside this strategy's band, 'shadow' only "
+                "records the refusal it would have made, 'off' disables it."
+            ),
         },
-        "take_profit_points": {
-            "default": 8.0, "type": "float", "min": 1.0, "max": 500.0,
-            "label": "Take Profit (pts)",
-            "tooltip": "Favourable move in pts of premium that closes the structure.",
+        "block_trending_market": {
+            "default": True,
+            "type": "bool",
+            "label": "Block Trending Entries",
+            "tooltip": (
+                "Refuse new entries while the trend factor says up/down — a "
+                "trend walks through a sold strike. ADX is not available in "
+                "the intelligence layer, so the trend factor is the axis."
+            ),
         },
-        "stop_loss_rupee": {
-            "default": 0.0, "type": "float", "min": 0.0, "max": 100000.0,
-            "label": "Stop Loss (rupees)",
-            "tooltip": "Absolute ₹ stop per structure (exit_unit='rupee'). 0 = disabled.",
+        "iv_rv_min_edge": {
+            "default": 0.0,
+            "type": "float",
+            "min": -10.0,
+            "max": 10.0,
+            "label": "Min IV/RV Edge (vol pts)",
+            "tooltip": (
+                "Refuse new entries when implied vol is cheaper than realised "
+                "vol by more than this. 0 refuses only a negative edge; set a "
+                "wide negative value to switch the axis off."
+            ),
         },
-        "take_profit_rupee": {
-            "default": 0.0, "type": "float", "min": 0.0, "max": 100000.0,
-            "label": "Take Profit (rupees)",
-            "tooltip": "Absolute ₹ target per structure (exit_unit='rupee'). 0 = disabled.",
+        "regime_require_data": {
+            "default": False,
+            "type": "bool",
+            "label": "Require Regime Data",
+            "tooltip": (
+                "When on, a missing VIX / trend / IV-RV reading is itself a "
+                "refusal. Off by default so a cold intelligence layer does "
+                "not silently stop a strategy."
+            ),
         },
-        "trailing_stop_points": {
-            "default": 5.0, "type": "float", "min": 0.0, "max": 200.0,
-            "label": "Trailing Stop (pts)", "tooltip": "0 disables.",
-        },
-        "trailing_activation_points": {
-            "default": 3.0, "type": "float", "min": 0.0, "max": 200.0,
-            "label": "Trailing Activation (pts)", "tooltip": "Start trailing after this profit.",
-        },
-        "squareoff_minutes_before_close": {
-            "default": 30, "type": "int", "min": 0, "max": 240,
-            "label": "EOD Squareoff (min)", "tooltip": "Square off before close.",
-        },
-        "min_days_to_expiry": {
-            "default": 2, "type": "int", "min": 0, "max": 30,
-            "label": "Min DTE", "tooltip": "Minimum days to expiry to enter.",
-        },
-        "min_iv_percentile": {
-            "default": 0.0, "type": "float", "min": 0.0, "max": 100.0,
-            "label": "Min IV Percentile", "tooltip": "0 disables.",
-        },
-        "max_iv_percentile": {
-            "default": 100.0, "type": "float", "min": 0.0, "max": 100.0,
-            "label": "Max IV Percentile", "tooltip": "100 disables.",
-        },
-        "min_iv_spread_over_rv": {
-            "default": 3.0, "type": "float", "min": 0.0, "max": 20.0,
-            "label": "Min IV Spread over RV (vol pts)",
-            "tooltip": "Required IV_7DTE - RV_20D spread to enter.",
-        },
-        "vix_min": {
-            "default": 15.0, "type": "float", "min": 5.0, "max": 50.0,
-            "label": "Min VIX", "tooltip": "Below this, IV too cheap to sell.",
-        },
-        "vix_max": {
-            "default": 30.0, "type": "float", "min": 5.0, "max": 100.0,
-            "label": "Max VIX", "tooltip": "Above this, IV too expensive / risky.",
-        },
-        "adx_max": {
-            "default": 20.0, "type": "float", "min": 5.0, "max": 100.0,
-            "label": "Max ADX", "tooltip": "Above this, market is trending.",
-        },
-        "kill_nifty_move_pts": {
-            "default": 300.0, "type": "float", "min": 50.0, "max": 2000.0,
-            "label": "Kill: NIFTY Move (pts)",
-            "tooltip": "Intraday move beyond this triggers kill.",
-        },
-        "kill_iv_drop_vol_pts": {
-            "default": 5.0, "type": "float", "min": 0.0, "max": 50.0,
-            "label": "Kill: IV Drop (vol pts)",
-            "tooltip": "IV drop beyond this triggers kill.",
+        "alert_response": {
+            "default": "pause",
+            "type": "str",
+            "label": "Alert Response",
+            "tooltip": (
+                "What a portfolio alert does: 'pause' stops new entries, "
+                "'exit' also requests a close when this runner is a major "
+                "contributor, 'ignore' takes no action."
+            ),
         },
     }
+
+    # --- geometry (parameterised, never hardcoded) -------------------------
+
+    def leg_plan(self) -> list[dict[str, Any]]:
+        """The four legs, built from this instance's parameters.
+
+        Declared here rather than imported from the engine: plugins receive
+        data from the engine (C2) and may not reach into ``backtest.options``.
+        Offsets are signed points from ATM; the builder resolves them against
+        the live chain and snaps outward when a strike is missing.
+        """
+        short = abs(
+            int(
+                getattr(self, "short_offset_points", DEFAULT_SHORT_OFFSET_POINTS)
+                or 0
+            )
+        )
+        wing = int(
+            getattr(self, "wing_width_points", DEFAULT_WING_POINTS)
+            or DEFAULT_WING_POINTS
+        )
+        if wing < 1:
+            raise ValueError(f"wing_width_points must be >= 1, got {wing}")
+        return [
+            {"side": "SELL", "option_type": "CE", "offset_points": short},
+            {"side": "SELL", "option_type": "PE", "offset_points": -short},
+            {"side": "BUY", "option_type": "CE", "offset_points": short + wing},
+            {"side": "BUY", "option_type": "PE", "offset_points": -(short + wing)},
+        ]
+
+    def build_opening_intent(self, view: MarketView | None) -> dict[str, Any] | None:
+        """Attach the resolved leg plan to the opening intent.
+
+        The bridge reads ``legs`` and ``snap_policy`` straight off this dict and
+        hands them to the structure builder — one channel, no globals.
+        """
+        # Entry-time level gate: a band declared on the class is held
+        # when the entry is actually taken, not only when it changes.
+        if not regime_gate.entry_allowed(self):
+            return None
+        intent = super().build_opening_intent(view)
+        if intent is None:
+            return None
+        intent["legs"] = self.leg_plan()
+        intent["snap_policy"] = str(getattr(self, "snap_policy", "outer") or "outer")
+        return intent
+
+    # --- entry view: NEUTRAL, the structure is the signal ------------------
 
     def generate_market_view(self, candles) -> MarketView | None:
         if candles is None or candles.empty or "close" not in candles.columns:
