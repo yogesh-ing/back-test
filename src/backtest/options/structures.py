@@ -137,6 +137,30 @@ class OptionStructure(ABC):
             return contract
         return entry
 
+    def _require_both_sides(
+        self,
+        chain: Any,
+        strike: Decimal,
+    ) -> tuple[OptionContract, OptionContract]:
+        """Fetch both CE and PE contracts at ``strike`` from a two-sided chain.
+
+        Expects ``chain`` to be a nested dict ``{strike: {"CE": c, "PE": c}}``.
+        """
+        entry = chain.get(strike)
+        if entry is None:
+            raise ValueError(f"No contract found for strike {strike}")
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"{type(self).__name__} requires a two-sided chain "
+                f"{{strike: {{'CE': c, 'PE': c}}}} at strike {strike}"
+            )
+        call_contract = entry.get("CE")
+        put_contract = entry.get("PE")
+        if call_contract is None or put_contract is None:
+            missing = "CE" if call_contract is None else "PE"
+            raise ValueError(f"No {missing} contract at strike {strike}")
+        return call_contract, put_contract
+
     def _estimate_net_premium(
         self,
         priced_legs: list[tuple[OptionContract, OptionLeg]],
@@ -235,8 +259,6 @@ class LongCall(OptionStructure):
             metadata={
                 "strike": str(strike),
                 "option_type": "CE",
-                # Per-leg strike map keyed by trading symbol — the paper
-                # broker reads this to stamp strikes on each position.
                 "strikes": {leg.trading_symbol: str(strike)},
             },
         )
@@ -647,6 +669,191 @@ class ShortStraddle(_StraddleBase):
 
 
 # ---------------------------------------------------------------------------
+# Iron Condor — true 4-leg defined-risk (sells OTM, buys further OTM wings)
+# ---------------------------------------------------------------------------
+
+class IronCondor(OptionStructure):
+    """Iron condor — sell OTM call + OTM put, buy further OTM wings.
+
+    Legs (NIFTY spot 25000, step 50, strikes picked sorted ascending [s0,s1,s2,s3]):
+      1. BUY  s0 PE  (lowest strike, further OTM put wing)
+      2. SELL s1 PE  (OTM put near ATM)
+      3. SELL s2 CE  (OTM call near ATM)
+      4. BUY  s3 CE  (highest strike, further OTM call wing)
+
+    The two short legs collect the credit; the two long wings cap the loss.
+    Max loss = (wing_width - net_credit) × lot_size × lots, clamped >= 0.
+
+    Requires a two-sided chain ``{strike: {"CE": c, "PE": c}}``.
+    """
+
+    name = "iron_condor"
+    description = (
+        "Iron condor — sell OTM strangle, buy further OTM wings for defined risk."
+    )
+    min_legs = 4
+    max_legs = 4
+
+    def build(
+        self,
+        view: MarketView,
+        strikes: list[Decimal],
+        chain: Any,
+        expiry: date,
+        strategy_name: str = "",
+        distance_pct: float | None = None,
+    ) -> TradeIntent:
+        if len(strikes) < 4:
+            raise ValueError("IronCondor requires exactly 4 strikes")
+        # Strikes come back sorted ascending: [long_put_wing, short_put,
+        # short_call, long_call_wing].
+        long_put_strike, short_put_strike, short_call_strike, long_call_strike = (
+            Decimal(str(s)) for s in strikes[:4]
+        )
+
+        _, long_put_contract = self._require_both_sides(chain, long_put_strike)
+        _, put_contract = self._require_both_sides(chain, short_put_strike)
+        call_contract, _ = self._require_both_sides(chain, short_call_strike)
+        long_call_contract, _ = self._require_both_sides(chain, long_call_strike)
+
+        long_put_leg = self._build_leg(long_put_contract, "BUY")
+        short_put_leg = self._build_leg(put_contract, "SELL")
+        short_call_leg = self._build_leg(call_contract, "SELL")
+        long_call_leg = self._build_leg(long_call_contract, "BUY")
+
+        return TradeIntent(
+            view=view,
+            structure_type="iron_condor",
+            estimated_premium=self._estimate_net_premium(
+                [
+                    (long_put_contract, long_put_leg),
+                    (put_contract, short_put_leg),
+                    (call_contract, short_call_leg),
+                    (long_call_contract, long_call_leg),
+                ],
+                view,
+                expiry,
+            ),
+            legs=(long_put_leg, short_put_leg, short_call_leg, long_call_leg),
+            expiry=expiry,
+            strategy_name=strategy_name,
+            metadata={
+                "long_put_strike": str(long_put_strike),
+                "short_put_strike": str(short_put_strike),
+                "short_call_strike": str(short_call_strike),
+                "long_call_strike": str(long_call_strike),
+                "short_offset_points": str(
+                    abs(short_call_strike - short_put_strike) / 2
+                    if short_call_strike != short_put_strike
+                    else 0
+                ),
+                "wing_width_points": str(
+                    abs(long_call_strike - short_call_strike)
+                ),
+                "option_type": "BOTH",
+                "strikes": {
+                    long_put_leg.trading_symbol: str(long_put_strike),
+                    short_put_leg.trading_symbol: str(short_put_strike),
+                    short_call_leg.trading_symbol: str(short_call_strike),
+                    long_call_leg.trading_symbol: str(long_call_strike),
+                },
+            },
+        )
+
+
+# ---------------------------------------------------------------------------
+# Iron Butterfly — 4-leg defined-risk (buys ATM straddle, sells OTM wings)
+# ---------------------------------------------------------------------------
+
+class IronButterfly(OptionStructure):
+    """Iron butterfly — buy ATM call + ATM put, sell further OTM wings.
+
+    Legs (NIFTY spot 25000, strikes picked sorted ascending [s0,s1,s2,s3]):
+      1. BUY  s1 CE  (lower-middle, ATM-ish call)
+      2. BUY  s2 PE  (upper-middle, ATM-ish put)
+      3. SELL s3 CE  (highest, OTM call wing)
+      4. SELL s0 PE  (lowest, OTM put wing)
+
+    Net debit at entry. Max profit = (wing_width - net_debit) × lot_size × lots,
+    max loss = net_debit × lot_size × lots.
+
+    Requires a two-sided chain ``{strike: {"CE": c, "PE": c}}``.
+    """
+
+    name = "iron_butterfly"
+    description = (
+        "Iron butterfly — buy ATM straddle, sell OTM wings for defined-risk "
+        "neutral exposure."
+    )
+    min_legs = 4
+    max_legs = 4
+
+    def build(
+        self,
+        view: MarketView,
+        strikes: list[Decimal],
+        chain: Any,
+        expiry: date,
+        strategy_name: str = "",
+        distance_pct: float | None = None,
+    ) -> TradeIntent:
+        if len(strikes) < 4:
+            raise ValueError("IronButterfly requires exactly 4 strikes")
+        # Strikes come back sorted ascending:
+        # [short_put_wing, long_call_atm, long_put_atm, short_call_wing].
+        short_put_wing_strike, long_call_strike, long_put_strike, short_call_wing_strike = (
+            Decimal(str(s)) for s in strikes[:4]
+        )
+
+        call_contract, _ = self._require_both_sides(chain, long_call_strike)
+        _, put_contract = self._require_both_sides(chain, long_put_strike)
+        short_call_wing_contract, _ = self._require_both_sides(
+            chain, short_call_wing_strike
+        )
+        _, short_put_wing_contract = self._require_both_sides(
+            chain, short_put_wing_strike
+        )
+
+        long_call_leg = self._build_leg(call_contract, "BUY")
+        long_put_leg = self._build_leg(put_contract, "BUY")
+        short_call_leg = self._build_leg(short_call_wing_contract, "SELL")
+        short_put_leg = self._build_leg(short_put_wing_contract, "SELL")
+
+        return TradeIntent(
+            view=view,
+            structure_type="iron_butterfly",
+            estimated_premium=self._estimate_net_premium(
+                [
+                    (call_contract, long_call_leg),
+                    (put_contract, long_put_leg),
+                    (short_call_wing_contract, short_call_leg),
+                    (short_put_wing_contract, short_put_leg),
+                ],
+                view,
+                expiry,
+            ),
+            legs=(long_call_leg, long_put_leg, short_call_leg, short_put_leg),
+            expiry=expiry,
+            strategy_name=strategy_name,
+            metadata={
+                "atm_strike": str(long_call_strike),
+                "wing_strike_call": str(short_call_wing_strike),
+                "wing_strike_put": str(short_put_wing_strike),
+                "wing_width_points": str(
+                    abs(short_call_wing_strike - long_call_strike)
+                ),
+                "option_type": "BOTH",
+                "strikes": {
+                    long_call_leg.trading_symbol: str(long_call_strike),
+                    long_put_leg.trading_symbol: str(long_put_strike),
+                    short_call_leg.trading_symbol: str(short_call_wing_strike),
+                    short_put_leg.trading_symbol: str(short_put_wing_strike),
+                },
+            },
+        )
+
+
+# ---------------------------------------------------------------------------
 # Structure factory
 # ---------------------------------------------------------------------------
 
@@ -658,7 +865,7 @@ def create_structure(structure_type: str) -> OptionStructure:
     structure_type:
         One of ``"long_call"``, ``"long_put"``, ``"bull_call_spread"``,
         ``"bear_put_spread"``, ``"strangle"``, ``"long_straddle"``,
-        ``"short_straddle"``.
+        ``"short_straddle"``, ``"iron_condor"``, ``"iron_butterfly"``.
     """
     structures = {
         "long_call": LongCall,
@@ -668,6 +875,8 @@ def create_structure(structure_type: str) -> OptionStructure:
         "strangle": ShortStrangle,
         "long_straddle": LongStraddle,
         "short_straddle": ShortStraddle,
+        "iron_condor": IronCondor,
+        "iron_butterfly": IronButterfly,
     }
     cls = structures.get(structure_type)
     if cls is None:

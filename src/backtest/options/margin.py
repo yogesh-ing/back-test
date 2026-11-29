@@ -24,6 +24,7 @@ Usage::
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 from backtest.strategy.intent import TradeIntent
@@ -352,3 +353,78 @@ class PreTradeRiskCheck:
             )
 
         return RiskCheckResult(allowed=True)
+
+
+# ---------------------------------------------------------------------------
+# Combined multi-leg margin — defined-risk structures
+# ---------------------------------------------------------------------------
+
+def calculate_multi_leg_margin(
+    calc: MarginCalculator,
+    legs: list[dict],
+    underlying_price: float,
+    lot_size: int = 25,
+) -> MarginResult:
+    """Combined SPAN + Exposure margin for a defined-risk multi-leg structure.
+
+    NSE-defined-risk rule: the bought wings offset the sold legs, so margin is
+    not the sum of all four legs.  V1 conservative form::
+
+        margin = max(0, sum(sell_leg_net_margins) - sum(buy_leg_net_margins))
+
+    A credit structure whose wings are wide enough can legitimately compute to
+    ₹0 margin here — that is the defined-risk benefit, not a bug.  The
+    pre-trade risk gate (``execution_gate.PreTradeRiskGate``) still applies
+    its own per-trade loss ceiling independently.
+
+    Each leg dict carries:
+        side:        "BUY" or "SELL"
+        strike:      strike price (float)
+        premium:     entry premium per unit (float)
+        quantity:    lots (int)
+        lot_size:    lot size (int)
+
+    Returns a :class:`MarginResult` with ``net_margin`` as the combined
+    requirement and ``initial_margin`` set to the same value.
+    """
+    sell_margin = Decimal("0")
+    buy_margin = Decimal("0")
+
+    for leg in legs:
+        side = str(leg.get("side", "")).upper()
+        strike = float(leg.get("strike", 0.0) or 0.0)
+        premium = float(leg.get("premium", 0.0) or 0.0)
+        quantity = int(leg.get("quantity", 1) or 1)
+        leg_lot_size = int(leg.get("lot_size", lot_size) or lot_size)
+
+        if side == "SELL":
+            result = calc.calculate_short_margin(
+                underlying_price,
+                strike,
+                leg_lot_size,
+                quantity,
+                premium,
+            )
+            sell_margin += Decimal(str(result.net_margin))
+        elif side == "BUY":
+            result = calc.calculate_long_margin(
+                premium,
+                leg_lot_size,
+                quantity,
+            )
+            buy_margin += Decimal(str(result.net_margin))
+        else:
+            raise ValueError(
+                f"leg side must be BUY or SELL, got {side!r}"
+            )
+
+    combined = max(Decimal("0"), sell_margin - buy_margin)
+    combined_f = float(combined)
+
+    return MarginResult(
+        initial_margin=combined_f,
+        span_margin=combined_f,
+        exposure_margin=0.0,
+        premium_margin=0.0,
+        net_margin=combined_f,
+    )

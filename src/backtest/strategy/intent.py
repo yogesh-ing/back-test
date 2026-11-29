@@ -208,5 +208,6 @@ _VALID_STRUCTURES: frozenset[str] = frozenset({
     "short_straddle",
     "strangle",
     "iron_condor",
+    "iron_butterfly",
     "calendar_spread",
 })

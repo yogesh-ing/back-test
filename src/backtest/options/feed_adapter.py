@@ -31,7 +31,7 @@ __all__ = ["FeedQuoteAdapter"]
 
 #: Lot sizes / strike steps per underlying until the broker instrument master
 #: is wired in (Phase 3). Mirrors SyntheticChainGenerator's constants.
-_LOT_SIZES = {"NIFTY": 75, "BANKNIFTY": 35}
+_LOT_SIZES = {"NIFTY": 25, "BANKNIFTY": 15}
 _STRIKE_STEPS = {"NIFTY": 50, "BANKNIFTY": 100}
 
 

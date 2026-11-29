@@ -175,7 +175,7 @@ class TestChainScale:
         chain = generator.generate_chain("NIFTY", option_type="CE")
         contract = chain[min(chain, key=lambda s: abs(float(s) - nifty_spot))]
 
-        assert contract.lot_size == SyntheticChainGenerator.LOT_SIZES["NIFTY"] == 75
+        assert contract.lot_size == SyntheticChainGenerator.LOT_SIZES["NIFTY"] == 25
         # The old bug produced "NIFTY2609" + a ~3 digit strike (e.g. 400CE).
         assert contract.trading_symbol.startswith("NIFTY26")
         assert len(contract.trading_symbol) > len("NIFTY2609400CE")

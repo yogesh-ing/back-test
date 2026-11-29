@@ -122,6 +122,8 @@ from backtest.options.selector import create_selector
 from backtest.options.structures import (
     BearPutSpread,
     BullCallSpread,
+    IronButterfly,
+    IronCondor,
     LongCall,
     LongPut,
     LongStraddle,
@@ -215,6 +217,9 @@ STRUCTURES: dict[str, tuple[Any, str]] = {
     "long_straddle": (LongStraddle(), "BOTH"),
     "short_straddle": (ShortStraddle(), "BOTH"),
     "strangle": (ShortStrangle(), "BOTH"),
+    # Two-sided four-leg defined-risk structures.
+    "iron_condor": (IronCondor(), "BOTH"),
+    "iron_butterfly": (IronButterfly(), "BOTH"),
 }
 
 #: One- vs two-strike structures.
@@ -226,6 +231,8 @@ _STRICKES_NEEDED = {
     "bull_call_spread": 2,
     "bear_put_spread": 2,
     "short_strangle": 2,
+    "iron_condor": 4,
+    "iron_butterfly": 4,
 }
 
 #: Risk-free rate used for the display-only Greeks (a dashboard column, not a

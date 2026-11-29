@@ -115,7 +115,7 @@ class SyntheticChainGenerator:
     Black-Scholes so premiums differ per strike/expiry.
     """
 
-    LOT_SIZES = {"NIFTY": 75, "BANKNIFTY": 35}
+    LOT_SIZES = {"NIFTY": 25, "BANKNIFTY": 15}
     STRIKE_STEPS = {"NIFTY": 50, "BANKNIFTY": 100}
     DEFAULT_SPOTS = {"NIFTY": 24800.0, "BANKNIFTY": 52000.0}
     VOL = {"NIFTY": 0.12, "BANKNIFTY": 0.15}

@@ -406,3 +406,106 @@ def calculate_greeks(
     """
     bs = BlackScholes(risk_free_rate=risk_free_rate, volatility=volatility)
     return bs.greeks(spot, strike, expiry_days / 365.0, option_type)
+
+
+# ---------------------------------------------------------------------------
+# Net multi-leg Greeks
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class MultiLegGreeks:
+    """Aggregated Greeks across a multi-leg option structure.
+
+    Attributes
+    ----------
+    net_delta, net_gamma, net_theta, net_vega, net_rho:
+        Sum of per-leg Greeks weighted by side sign (+1 for long/BUY,
+        -1 for short/SELL) and scaled by ``quantity * lot_size``.
+    net_price:
+        Sum of per-leg prices weighted the same way (net premium per unit
+        × quantity × lot_size).
+    legs:
+        Number of legs aggregated.
+    """
+
+    net_delta: float
+    net_gamma: float
+    net_theta: float
+    net_vega: float
+    net_rho: float
+    net_price: float
+    legs: int
+
+
+def calculate_multi_leg_greeks(
+    bs: BlackScholes,
+    spot: float,
+    expiry_days: int,
+    legs: list[dict],
+    volatility: float = 0.20,
+    risk_free_rate: float = 0.06,
+) -> MultiLegGreeks:
+    """Aggregate Greeks across a multi-leg option structure.
+
+    Each leg dict must carry:
+
+        side:            "BUY" (long, +1) or "SELL" (short, -1)
+        strike:          strike price
+        option_type:     "CE" or "PE"
+        quantity:        number of lots (default 1)
+        lot_size:        units per lot (default 25)
+
+    Greeks are weighted by ``side_sign * quantity * lot_size`` and summed,
+    giving the net Greeks of the whole structure.  A fully hedged long-wing /
+    short-wing structure can legitimately net to near-zero Greeks — that is
+    the defined-risk benefit, not a bug.
+    """
+    expiry_years = expiry_days / 365.0
+
+    net_delta = 0.0
+    net_gamma = 0.0
+    net_theta = 0.0
+    net_vega = 0.0
+    net_rho = 0.0
+    net_price = 0.0
+
+    for leg in legs:
+        side = str(leg.get("side", "")).upper()
+        strike = float(leg.get("strike", 0.0) or 0.0)
+        option_type = str(leg.get("option_type", "CE")).upper()
+        quantity = int(leg.get("quantity", 1) or 1)
+        lot_size = int(leg.get("lot_size", 25) or 25)
+
+        if side == "BUY":
+            sign = 1.0
+        elif side == "SELL":
+            sign = -1.0
+        else:
+            raise ValueError(f"leg side must be BUY or SELL, got {side!r}")
+
+        g = bs.greeks(
+            spot,
+            strike,
+            expiry_years,
+            option_type,
+            volatility,
+            risk_free_rate,
+        )
+
+        weight = sign * quantity * lot_size
+        net_delta += g.delta * weight
+        net_gamma += g.gamma * weight
+        net_theta += g.theta * weight
+        net_vega += g.vega * weight
+        net_rho += g.rho * weight
+        net_price += g.price * weight
+
+    return MultiLegGreeks(
+        net_delta=net_delta,
+        net_gamma=net_gamma,
+        net_theta=net_theta,
+        net_vega=net_vega,
+        net_rho=net_rho,
+        net_price=net_price,
+        legs=len(legs),
+    )
