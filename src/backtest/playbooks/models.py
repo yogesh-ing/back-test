@@ -29,7 +29,9 @@ VALID_STRUCTURES = frozenset(
         "long_straddle",
         "short_straddle",
         "strangle",
+        "iron_fly",
         "iron_condor",
+        "broken_wing_butterfly",
         "calendar_spread",
         "direction_aware",
     }

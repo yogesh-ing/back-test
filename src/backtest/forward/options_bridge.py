@@ -125,6 +125,7 @@ from backtest.options.structures import (
     LongCall,
     LongPut,
     LongStraddle,
+    MultiLegStructure,
     ShortStraddle,
     ShortStrangle,
 )
@@ -215,9 +216,21 @@ STRUCTURES: dict[str, tuple[Any, str]] = {
     "long_straddle": (LongStraddle(), "BOTH"),
     "short_straddle": (ShortStraddle(), "BOTH"),
     "strangle": (ShortStrangle(), "BOTH"),
+    # Single-expiry multi-leg (2-4 legs). Geometry is declared by the
+    # strategy's ``legs`` plan and resolved at build time — nothing about
+    # the offsets, widths or strikes lives in this map.
+    "iron_fly": (MultiLegStructure(name="iron_fly"), "BOTH"),
+    "iron_condor": (MultiLegStructure(name="iron_condor"), "BOTH"),
+    "broken_wing_butterfly": (
+        MultiLegStructure(name="broken_wing_butterfly"),
+        "BOTH",
+    ),
+    "multi_leg": (MultiLegStructure(name="multi_leg"), "BOTH"),
 }
 
-#: One- vs two-strike structures.
+#: One- vs two-strike structures. Multi-leg names are deliberately absent:
+#: their strikes come from the strategy's ``legs`` plan (one ATM hint is all
+#: the selector is asked for), never from a fixed count here.
 _STRICKES_NEEDED = {
     "long_call": 1,
     "long_put": 1,
@@ -757,7 +770,14 @@ class OptionsBridge:
             if blocked is not None:
                 return blocked
             result = self._execute(
-                view, rule.structure, strategy_name, entry_dt=tick_entry_dt
+                view,
+                rule.structure,
+                strategy_name,
+                entry_dt=tick_entry_dt,
+                # Multi-leg geometry travels with the intent; structures that
+                # do not use it ignore both values.
+                legs=intent.get("legs"),
+                snap_policy=intent.get("snap_policy"),
             )
             if result and not result.get("rejected") and not result.get("halted"):
                 # The bucket is spent only by a fill that actually happened.
@@ -2786,6 +2806,8 @@ class OptionsBridge:
         strategy_name: str,
         *,
         entry_dt: Optional[datetime] = None,
+        legs: Any = None,
+        snap_policy: Optional[str] = None,
     ) -> dict[str, Any]:
         from backtest.options.paper_trading import InsufficientMarginError
 
@@ -2872,6 +2894,19 @@ class OptionsBridge:
         build_kwargs: dict[str, Any] = {}
         if self._active_rule is not None and self._active_rule.distance_pct:
             build_kwargs["distance_pct"] = float(self._active_rule.distance_pct)
+        if isinstance(structure, MultiLegStructure):
+            # Multi-leg geometry is declared, never inferred: the intent carries
+            # ``legs`` (see LegPlan) and optionally ``snap_policy``, and this is
+            # the only channel for it. An entry without a plan is refused here
+            # rather than defaulted, so no offset is ever silently invented.
+            if legs is None:
+                raise ValueError(
+                    f"{structure_type}: multi-leg entry declares no 'legs' plan "
+                    "(offsets from ATM) — this structure has no defaults"
+                )
+            build_kwargs["legs"] = legs
+            if snap_policy:
+                build_kwargs["snap_policy"] = str(snap_policy)
         intent = structure.build(
             view, strikes, chain, expiry, strategy_name=strategy_name, **build_kwargs
         )

@@ -207,6 +207,12 @@ _VALID_STRUCTURES: frozenset[str] = frozenset({
     "long_straddle",
     "short_straddle",
     "strangle",
+    # Single-expiry multi-leg (2-4 legs) served by MultiLegStructure. The
+    # geometry comes from the strategy's declared leg plan; the name only
+    # labels the intent for audit and risk entitlement.
+    "iron_fly",
     "iron_condor",
+    "broken_wing_butterfly",
+    "multi_leg",
     "calendar_spread",
 })

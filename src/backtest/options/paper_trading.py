@@ -1004,8 +1004,10 @@ class OptionPaperBroker:
                     ],
                     when=ts,
                 )
+                # Accrued only once the entry is accepted (see the margin
+                # check below): a refused structure must leave no charge
+                # behind, or total_equity carries a fee nobody paid.
                 statutory_fees = Decimal(str(fee_breakdown.total))
-                self._statutory_fees_paid += statutory_fees
             except Exception:
                 logger.exception(
                     "[option-paper] fee calculation failed for %s — "
@@ -1112,6 +1114,8 @@ class OptionPaperBroker:
 
         # Update cash — full cost including the statutory stack.
         self.available_cash -= net_cost + statutory_fees
+        # The fee stack is debited with the fill, never with the attempt.
+        self._statutory_fees_paid += statutory_fees
 
         # Log
         self._log_fill(intent, structure_id, fills, ts)

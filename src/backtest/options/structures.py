@@ -22,8 +22,9 @@ V1 scope: ``LongCall``, ``LongPut``, ``BullCallSpread``, ``BearPutSpread``.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from backtest.instruments.option import OptionContract
 from backtest.options.quote_providers import bs_price
@@ -647,6 +648,353 @@ class ShortStraddle(_StraddleBase):
 
 
 # ---------------------------------------------------------------------------
+# Parameterised multi-leg structures (single expiry, 2-4 legs)
+# ---------------------------------------------------------------------------
+
+#: How a leg honours a gap in the chain when its target strike is absent.
+#: ``outer`` (default) never tightens a wing; ``inner`` never widens one;
+#: ``nearest`` ignores direction. Unknown values are refused, never guessed.
+_SNAP_POLICIES = ("outer", "inner", "nearest")
+
+#: Single-expiry multi-leg names served by :class:`MultiLegStructure`. The
+#: name selects the audit label and risk entitlement; the geometry still comes
+#: from the strategy's declared ``legs``.
+_MULTI_LEG_STRUCTURES = frozenset(
+    {"iron_fly", "iron_condor", "broken_wing_butterfly", "multi_leg"}
+)
+
+
+def _to_decimal(value: Any, field: str) -> Decimal:
+    """Coerce a plan number to ``Decimal``, refusing anything non-numeric."""
+    try:
+        return value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError(f"LegPlan: {field} must be a number, got {value!r}") from exc
+
+
+@dataclass(frozen=True)
+class LegPlan:
+    """One leg of a multi-leg structure, stated as an offset from ATM.
+
+    Nothing about the structure is hardcoded: the strategy declares
+    ``legs=[...]`` in its ``opening_structure`` and the builder resolves each
+    offset against the live chain. Offsets are **signed** — positive is above
+    ATM, negative below — and exactly one of :attr:`offset_points` /
+    :attr:`offset_pct` carries the distance.
+
+    Examples (NIFTY ATM 25000)::
+
+        LegPlan("SELL", "CE", offset_points=0)       # 25000 CE
+        LegPlan("SELL", "PE", offset_points=0)       # 25000 PE
+        LegPlan("BUY",  "CE", offset_points=300)     # 25300 CE
+        LegPlan("BUY",  "PE", offset_points=-300)    # 24700 PE
+
+    Parameters
+    ----------
+    side:
+        ``"BUY"`` or ``"SELL"``.
+    option_type:
+        ``"CE"`` or ``"PE"``.
+    offset_points:
+        Distance from ATM in points (may be negative).
+    offset_pct:
+        Distance from ATM as a percent of spot (e.g. ``1.2`` → ATM × 1.012).
+    snap:
+        Per-leg override of the chain-gap policy (``outer``/``inner``/
+        ``nearest``). ``None`` uses the builder's ``snap_policy``.
+    quantity:
+        Lots for this leg. Two legs at the same strike and side are refused —
+        use ``quantity`` for size, not a duplicate leg.
+    """
+
+    side: str
+    option_type: str
+    offset_points: Decimal | None = None
+    offset_pct: Decimal | None = None
+    snap: str | None = None
+    quantity: int = 1
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "side", str(self.side).strip().upper())
+        object.__setattr__(
+            self, "option_type", str(self.option_type).strip().upper()
+        )
+        if self.side not in ("BUY", "SELL"):
+            raise ValueError(f"LegPlan: side must be BUY or SELL, got {self.side!r}")
+        if self.option_type not in ("CE", "PE"):
+            raise ValueError(
+                f"LegPlan: option_type must be CE or PE, got {self.option_type!r}"
+            )
+        if (self.offset_points is None) == (self.offset_pct is None):
+            raise ValueError(
+                "LegPlan: give exactly one of offset_points / offset_pct "
+                "(0 is ATM; positive is above ATM, negative below)"
+            )
+        if self.offset_points is not None:
+            object.__setattr__(
+                self, "offset_points", _to_decimal(self.offset_points, "offset_points")
+            )
+        if self.offset_pct is not None:
+            object.__setattr__(
+                self, "offset_pct", _to_decimal(self.offset_pct, "offset_pct")
+            )
+        if self.snap is not None:
+            snap = str(self.snap).strip().lower()
+            if snap not in _SNAP_POLICIES:
+                raise ValueError(
+                    f"LegPlan: snap must be one of {_SNAP_POLICIES}, got {self.snap!r}"
+                )
+            object.__setattr__(self, "snap", snap)
+        quantity = int(self.quantity)
+        if quantity < 1:
+            raise ValueError(f"LegPlan: quantity must be >= 1, got {quantity}")
+        object.__setattr__(self, "quantity", quantity)
+
+    @classmethod
+    def from_mapping(cls, raw: Any) -> "LegPlan":
+        """Build a plan from the dict a strategy declares (``type`` accepted)."""
+        if isinstance(raw, LegPlan):
+            return raw
+        if not isinstance(raw, dict):
+            raise ValueError(f"LegPlan: expected a mapping, got {type(raw).__name__}")
+        data = dict(raw)
+        if "type" in data and "option_type" not in data:
+            data["option_type"] = data.pop("type")
+        allowed = {
+            "side",
+            "option_type",
+            "offset_points",
+            "offset_pct",
+            "snap",
+            "quantity",
+        }
+        unknown = set(data) - allowed
+        if unknown:
+            raise ValueError(f"LegPlan: unknown key(s) {sorted(unknown)}")
+        return cls(**data)
+
+    @property
+    def offset(self) -> Decimal:
+        """The declared offset in whatever unit the leg uses."""
+        return self.offset_points if self.offset_points is not None else self.offset_pct
+
+    @property
+    def is_pct(self) -> bool:
+        return self.offset_pct is not None
+
+    def target_strike(self, atm: Decimal) -> Decimal:
+        """Un-snapped strike this leg wants, given the ATM strike."""
+        if self.offset_pct is not None:
+            return atm * (Decimal("1") + self.offset_pct / Decimal("100"))
+        return atm + (self.offset_points or Decimal("0"))
+
+    def describe(self) -> dict[str, Any]:
+        """Audit-friendly snapshot for ``TradeIntent.metadata``."""
+        return {
+            "side": self.side,
+            "option_type": self.option_type,
+            "offset_points": (
+                str(self.offset_points) if self.offset_points is not None else None
+            ),
+            "offset_pct": str(self.offset_pct) if self.offset_pct is not None else None,
+            "snap": self.snap,
+            "quantity": self.quantity,
+        }
+
+
+class MultiLegStructure(OptionStructure):
+    """Single-expiry structure of 2-4 legs, resolved from a parameterised plan.
+
+    The strategy owns the geometry: it declares ``legs`` in
+    ``opening_structure`` (see :class:`LegPlan`) and this builder turns the
+    offsets into strikes against the live chain. No offset, width or strike
+    interval is baked in here — ``iron_fly`` and ``iron_condor`` are simply
+    registered names for this builder, and a 3-leg structure works the same
+    way by declaring three legs.
+
+    Requires a **two-sided** chain ``{strike: {"CE": c, "PE": c}}`` — the flat
+    chain cannot hold both sides at one strike.
+    """
+
+    name = "multi_leg"
+    description = (
+        "Parameterised single-expiry structure — 2 to 4 legs whose strikes "
+        "are offsets from ATM, declared by the strategy."
+    )
+    min_legs = 2
+    max_legs = 4
+    #: Declared risk is derived from the legs (wing − credit); the plugin
+    #: states the number in its ExitPlan (``max_loss_inr``).
+    is_defined_risk = True
+
+    #: Fallback plan when the caller passes none (kept empty on purpose —
+    #: geometry belongs to the strategy, not to the builder).
+    default_legs: tuple[LegPlan, ...] = ()
+
+    def __init__(
+        self,
+        name: str | None = None,
+        description: str | None = None,
+        default_legs: Any = None,
+    ) -> None:
+        if name:
+            self.name = str(name)
+        if description:
+            self.description = str(description)
+        if default_legs is not None:
+            self.default_legs = tuple(
+                LegPlan.from_mapping(leg) for leg in default_legs
+            )
+
+    # -- plan / ATM ------------------------------------------------------
+
+    def _plan(self, legs: Any) -> tuple[LegPlan, ...]:
+        source = self.default_legs if legs is None else legs
+        if not source:
+            raise ValueError(
+                f"{self.name}: no leg plan — declare 'legs' in opening_structure "
+                "(offsets from ATM; nothing is hardcoded here)"
+            )
+        plan = tuple(LegPlan.from_mapping(leg) for leg in source)
+        if len(plan) < self.min_legs or len(plan) > self.max_legs:
+            raise ValueError(
+                f"{self.name}: {len(plan)} leg(s) declared; this builder supports "
+                f"{self.min_legs}-{self.max_legs} (single expiry)"
+            )
+        return plan
+
+    @staticmethod
+    def _resolve_atm_strike(
+        name: str,
+        view: MarketView | None,
+        strikes: list[Decimal],
+        chain: Any,
+    ) -> Decimal:
+        if not chain:
+            raise ValueError(f"{name} requires a non-empty chain")
+        if strikes:
+            return Decimal(str(strikes[0]))
+        spot = float(getattr(view, "spot_price", 0) or 0)
+        candidates = sorted(Decimal(str(s)) for s, c in chain.items() if c)
+        if not candidates:
+            raise ValueError(f"{name} found no strikes in chain")
+        if spot <= 0:
+            raise ValueError(
+                f"{name} requires either selected strikes or a positive spot"
+            )
+        spot_dec = Decimal(str(spot))
+        return min(candidates, key=lambda s: abs(s - spot_dec))
+
+    @staticmethod
+    def _resolve_leg_strike(
+        name: str,
+        plan: LegPlan,
+        atm: Decimal,
+        available: list[Decimal],
+        default_snap: str,
+    ) -> Decimal:
+        target = plan.target_strike(atm)
+        snap = plan.snap or default_snap
+        above = target >= atm
+        if snap == "nearest":
+            return min(available, key=lambda s: (abs(s - target), s))
+        if snap == "outer":
+            pool = [s for s in available if (s >= target if above else s <= target)]
+            if not pool:
+                raise ValueError(
+                    f"{name}: no strike at or beyond {target} for a "
+                    f"{plan.side} {plan.option_type} (outer snap) — chain ends "
+                    f"at {available[0]}..{available[-1]}"
+                )
+            return min(pool) if above else max(pool)
+        # inner — closest strike on the ATM side of the target
+        pool = [s for s in available if (s <= target if above else s >= target)]
+        if not pool:
+            raise ValueError(
+                f"{name}: no strike at or inside {target} for a "
+                f"{plan.side} {plan.option_type} (inner snap)"
+            )
+        return max(pool) if above else min(pool)
+
+    # -- build -----------------------------------------------------------
+
+    def build(
+        self,
+        view: MarketView,
+        strikes: list[Decimal],
+        chain: Any,
+        expiry: date,
+        strategy_name: str = "",
+        distance_pct: float | None = None,
+        legs: Any = None,
+        snap_policy: str | None = None,
+    ) -> TradeIntent:
+        """Resolve the declared plan into a :class:`TradeIntent`.
+
+        ``legs`` is the strategy's plan (mappings or :class:`LegPlan`). It is
+        required unless the builder was constructed with ``default_legs``.
+        ``distance_pct`` is ignored — this builder has no implicit distance.
+        """
+        plan = self._plan(legs)
+        default_snap = str(snap_policy or "outer").strip().lower()
+        if default_snap not in _SNAP_POLICIES:
+            raise ValueError(
+                f"{self.name}: snap_policy must be one of {_SNAP_POLICIES}, "
+                f"got {snap_policy!r}"
+            )
+
+        atm = self._resolve_atm_strike(self.name, view, strikes, chain)
+        available = sorted(Decimal(str(s)) for s, c in chain.items() if c)
+
+        priced: list[tuple[OptionContract, OptionLeg]] = []
+        leg_records: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for leg_plan in plan:
+            strike = self._resolve_leg_strike(
+                self.name, leg_plan, atm, available, default_snap
+            )
+            contract = self._contract_at(chain, strike, leg_plan.option_type)
+            leg = self._build_leg(contract, leg_plan.side, leg_plan.quantity)
+            key = (str(leg.instrument_token), str(leg.side).upper())
+            if key in seen:
+                raise ValueError(
+                    f"{self.name}: two legs resolved to {leg.trading_symbol} "
+                    f"{leg.side} — use LegPlan.quantity for size, not a duplicate leg"
+                )
+            seen.add(key)
+            priced.append((contract, leg))
+            leg_records.append(
+                {
+                    **leg_plan.describe(),
+                    "strike": str(strike),
+                    "trading_symbol": leg.trading_symbol,
+                    "instrument_token": leg.instrument_token,
+                    "snap_used": leg_plan.snap or default_snap,
+                }
+            )
+
+        return TradeIntent(
+            view=view,
+            structure_type=self.name,
+            estimated_premium=self._estimate_net_premium(priced, view, expiry),
+            legs=tuple(leg for _, leg in priced),
+            expiry=expiry,
+            strategy_name=strategy_name,
+            metadata={
+                "option_type": "BOTH",
+                "structure": self.name,
+                "atm_strike": str(atm),
+                "snap_policy": default_snap,
+                "legs": leg_records,
+                "strikes": {
+                    leg.trading_symbol: record["strike"]
+                    for (_, leg), record in zip(priced, leg_records)
+                },
+            },
+        )
+
+
+# ---------------------------------------------------------------------------
 # Structure factory
 # ---------------------------------------------------------------------------
 
@@ -658,7 +1006,13 @@ def create_structure(structure_type: str) -> OptionStructure:
     structure_type:
         One of ``"long_call"``, ``"long_put"``, ``"bull_call_spread"``,
         ``"bear_put_spread"``, ``"strangle"``, ``"long_straddle"``,
-        ``"short_straddle"``.
+        ``"short_straddle"``, or a parameterised multi-leg name
+        (``"iron_fly"``, ``"iron_condor"``, ``"broken_wing_butterfly"``,
+        ``"multi_leg"``).
+
+    The multi-leg names return an empty :class:`MultiLegStructure`: the
+    geometry (offsets, widths) is declared by the strategy at build time,
+    never baked in here.
     """
     structures = {
         "long_call": LongCall,
@@ -669,10 +1023,12 @@ def create_structure(structure_type: str) -> OptionStructure:
         "long_straddle": LongStraddle,
         "short_straddle": ShortStraddle,
     }
+    if structure_type in _MULTI_LEG_STRUCTURES:
+        return MultiLegStructure(name=structure_type)
     cls = structures.get(structure_type)
     if cls is None:
         raise ValueError(
             f"Unknown structure_type '{structure_type}'. "
-            f"Valid: {sorted(structures.keys())}"
+            f"Valid: {sorted(structures.keys()) + sorted(_MULTI_LEG_STRUCTURES)}"
         )
     return cls()

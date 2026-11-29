@@ -49,7 +49,9 @@ KNOWN_OPTION_STRUCTURES = (
     "short_straddle",
     "short_call",
     "short_put",
+    "iron_fly",
     "iron_condor",
+    "broken_wing_butterfly",
 )
 
 _CE_RE = re.compile(r"(?:\bCE\b|\d+CE\b)", re.IGNORECASE)
