@@ -335,7 +335,15 @@ def test_shadow_mode_lets_the_entry_through_and_keeps_the_evidence():
 
 
 def test_a_cold_feed_does_not_silently_stop_a_strategy():
-    """No provider, no manager: entries pass, with the gap recorded."""
+    """A feed that answers "no data": entries pass, with the gap recorded.
+
+    The cold feed is registered explicitly rather than assumed. Leaving the
+    provider unset made this test depend on whether some earlier test in the
+    process had built the portfolio-manager singleton — the gate would then
+    find a live snapshot and legitimately refuse, so the test failed by test
+    order rather than by behaviour.
+    """
+    regime_gate.register_levels_provider(lambda: None)
     strategy = get_strategy("iron_condor")()
 
     intent = strategy.build_opening_intent(_view())

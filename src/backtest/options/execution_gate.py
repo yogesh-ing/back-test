@@ -21,7 +21,10 @@ so a payload labelled ``long_call`` with a put inside it is rejected too.
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Iterable
+
+logger = logging.getLogger(__name__)
 
 #: What V1 may open: a long call or a long put, nothing else.
 V1_ALLOWED_STRUCTURES: frozenset[str] = frozenset({"long_call", "long_put"})
@@ -192,7 +195,14 @@ class PreTradeRiskGate:
     broker-boundary leg checks and are unchanged.
     """
 
-    def __init__(self, limits: Any = None, *, mode: str = "paper") -> None:
+    def __init__(
+        self,
+        limits: Any = None,
+        *,
+        mode: str = "paper",
+        budget: Any = None,
+        book: Any = None,
+    ) -> None:
         if limits is None:
             from backtest.risk_limits import load_risk_limits
 
@@ -201,6 +211,112 @@ class PreTradeRiskGate:
         self.mode = str(mode or "paper").strip().lower()
         self.kill_switch_engaged = bool(
             getattr(limits, "kill_switch_engaged_on_boot", False)
+        )
+        #: The cumulative budget (ADR-01 step 5). It needs the open book; a gate
+        #: with no book attached still answers every per-trade question and
+        #: simply skips the aggregate one, which is why wiring is additive.
+        self._budget = budget
+        self._explicit_budget = budget is not None
+        self._open_structures: Any = None
+        #: The last budget verdict, for the UI/journal to show *why*.
+        self.last_reservation: Any = None
+        if book is not None:
+            self.attach_book(book)
+
+    # -- the book -----------------------------------------------------------
+
+    def attach_book(self, book: Any) -> "PreTradeRiskGate":
+        """Let this gate see the open book, so it can judge the aggregate.
+
+        ``book`` is any object exposing ``get_open_structures()`` — the paper
+        broker, the live broker, or a test double. The budget is rebuilt over
+        it so a re-attached book can never leave stale room behind.
+        """
+        getter = getattr(book, "get_open_structures", None)
+        if not callable(getter):
+            raise TypeError(
+                f"{type(book).__name__} exposes no get_open_structures(); "
+                "the risk gate cannot judge the aggregate without it"
+            )
+        self._open_structures = getter
+        if not self._explicit_budget:
+            self._budget = None
+        return self
+
+    def _budget_for_checks(self) -> Any:
+        """The budget, or ``None`` when no book was ever attached."""
+        if self._budget is not None:
+            return self._budget
+        if self._open_structures is None:
+            return None
+        from backtest.options.risk_budget import RiskBudget
+
+        self._budget = RiskBudget(self.limits, book=self._open_structures)
+        return self._budget
+
+    def budget_summary(self) -> dict[str, Any] | None:
+        """Pools used/remaining for the UI; ``None`` when no book is attached."""
+        budget = self._budget_for_checks()
+        return None if budget is None else budget.summarise()
+
+    # -- the cumulative check ----------------------------------------------
+
+    def _check_budget(self, risk: Any, *, fallback_reserve_inr: float | None = None) -> Any:
+        """Judge one opening against everything already open.
+
+        Returns the :class:`Reservation` (``None`` when no book is attached) so
+        the caller can show the numbers. A refusal that the budget says is
+        *enforcing* raises :class:`StructureNotAllowedError` with the budget's
+        own reason code; a shadow refusal is logged and allowed, because that
+        is the whole point of shadow mode.
+        """
+        budget = self._budget_for_checks()
+        if budget is None:
+            return None
+        reservation = budget.check_opening(
+            structure_type=risk.structure_type,
+            underlying=risk.underlying,
+            expiry=risk.expiry,
+            declared_max_loss_inr=risk.declared_max_loss_inr,
+            is_defined_risk=risk.is_defined_risk,
+            fallback_reserve_inr=fallback_reserve_inr,
+        )
+        self.last_reservation = reservation
+        if reservation.blocked:
+            reason = (reservation.reasons or ("RISK_BUDGET_REFUSED",))[0]
+            raise StructureNotAllowedError(
+                reason,
+                " ".join(reservation.notes) or "the risk budget refused this opening",
+            )
+        if reservation.refused:
+            logger.warning(
+                "[risk-budget] SHADOW would refuse %s %s/%s: %s",
+                risk.structure_type,
+                risk.underlying,
+                risk.expiry,
+                " ".join(reservation.notes),
+            )
+        return reservation
+
+    def check_intent(self, intent: Any, *, fallback_reserve_inr: float | None = None) -> Any:
+        """Convenience for a caller holding only an intent (no quotes yet).
+
+        Delegates to :meth:`check_opening`, so intent-shaped and
+        number-shaped callers run the *same* code and the *same* budget. That
+        is what makes the engine and the dashboard verdicts one answer rather
+        than two rulebooks that happen to agree (ADR-01 step 5, merge gate:
+        UI/engine verdict parity).
+        """
+        from backtest.options.risk_budget import open_risk_from_intent
+
+        risk = open_risk_from_intent(intent)
+        return self.check_opening(
+            risk.structure_type,
+            underlying=risk.underlying,
+            expiry=risk.expiry,
+            declared_max_loss_inr=risk.declared_max_loss_inr,
+            is_defined_risk=risk.is_defined_risk,
+            fallback_reserve_inr=fallback_reserve_inr,
         )
 
     def permitted_structures(self) -> frozenset[str]:
@@ -214,7 +330,12 @@ class PreTradeRiskGate:
         quantity: int = 1,
         worst_case_loss_inr: float | None = None,
         order_value_inr: float | None = None,
-    ) -> None:
+        underlying: str = "",
+        expiry: Any = None,
+        declared_max_loss_inr: float | None = None,
+        is_defined_risk: bool = True,
+        fallback_reserve_inr: float | None = None,
+    ) -> Any:
         """Raise :class:`StructureNotAllowedError` unless this opening is permitted.
 
         ``worst_case_loss_inr``/``order_value_inr`` are checked when the
@@ -257,3 +378,30 @@ class PreTradeRiskGate:
                 f"order value ₹{float(order_value_inr):,.0f} exceeds the per-runner "
                 f"ceiling ₹{float(self.limits.per_runner_max_order_value_inr):,.0f}",
             )
+
+        # ADR-01 step 5 — the aggregate. Judged last, on the same rulebook, so
+        # the per-trade ceiling keeps its own reason code and a soak can still
+        # tell "too big alone" from "too big with everything else".
+        #
+        # Only when the caller actually states a risk context. A bare
+        # ``check_opening(structure, quantity=…, worst_case_loss_inr=…)`` is
+        # the pre-intent question the bridge asks before a ``TradeIntent``
+        # exists; it has no declared risk to charge and no expiry to
+        # concentrate in. Refusing it for a number the caller could not have
+        # supplied would block every entry, and skipping it silently is why
+        # the intent-level call below carries the full context.
+        if not (underlying or expiry is not None or declared_max_loss_inr is not None):
+            return None
+
+        from backtest.options.risk_budget import OpenRisk
+
+        return self._check_budget(
+            OpenRisk(
+                structure_type=structure,
+                underlying=str(underlying or "").upper(),
+                expiry=expiry,
+                declared_max_loss_inr=declared_max_loss_inr,
+                is_defined_risk=bool(is_defined_risk),
+            ),
+            fallback_reserve_inr=fallback_reserve_inr,
+        )

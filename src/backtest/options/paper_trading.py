@@ -389,6 +389,11 @@ class StructurePosition:
     underlying: str
     expiry: date
     legs: list[OptionPosition] = field(default_factory=list)
+    #: Declared worst-case loss for this structure as booked, including lots
+    #: (ADR-01). ``None`` = the strategy declared none.
+    declared_max_loss_inr: float | None = None
+    #: Loss capped by construction vs capped by a stop — two risk pools.
+    is_defined_risk: bool = True
     opened_at: datetime = field(default_factory=_now_utc)
     closed_at: datetime | None = None
     #: Why the structure closed (T0.2). One of ``"manual"``,
@@ -1106,6 +1111,12 @@ class OptionPaperBroker:
             underlying=intent.view.underlying,
             expiry=intent.expiry,
             legs=positions,
+            declared_max_loss_inr=(
+                float(intent.declared_max_loss_inr)
+                if intent.declared_max_loss_inr is not None
+                else None
+            ),
+            is_defined_risk=bool(intent.is_defined_risk),
             opened_at=ts,
             entry_session_date=_ist_session_date(ts),
             statutory_fees=statutory_fees,
@@ -1771,14 +1782,132 @@ class OptionPaperBroker:
             if p.status == PositionStatus.OPEN
         )
 
+    def get_positions(self) -> list[Any]:
+        """The paper book, in the broker's shape (ADR-03 §3).
+
+        Netted per contract, signed — the same view a venue would report, so
+        reconciliation can run against paper without a special case. A long 75
+        and a short 75 of one contract net to flat here exactly as they would
+        at a real broker; the legs still exist as positions, and the structure
+        book is where that detail lives.
+        """
+        from backtest.brokers.base import BrokerPosition
+
+        netted: dict[str, list[Any]] = {}
+        for position in self._positions.values():
+            if position.status != PositionStatus.OPEN:
+                continue
+            netted.setdefault(str(position.trading_symbol), []).append(position)
+
+        out: list[Any] = []
+        for symbol, legs in netted.items():
+            net_quantity = sum(
+                int(leg.total_quantity) * (1 if str(leg.side).upper() == "BUY" else -1)
+                for leg in legs
+            )
+            if net_quantity == 0:
+                continue
+            # Average price of the side actually held. Netting a sell against a
+            # buy and calling the difference an average produces a number no
+            # venue reports (a 75@30 long with 25@50 sold is still a 30 average).
+            held_side = "BUY" if net_quantity > 0 else "SELL"
+            held = [
+                leg for leg in legs
+                if str(leg.side).upper() == held_side
+            ]
+            held_units = sum(int(leg.total_quantity) for leg in held)
+            weighted = (
+                sum(leg.entry_price * int(leg.total_quantity) for leg in held)
+                if held_units
+                else None
+            )
+            out.append(
+                BrokerPosition(
+                    symbol=symbol,
+                    net_quantity=net_quantity,
+                    average_price=(
+                        float(weighted) / held_units if weighted is not None else None
+                    ),
+                    product="PAPER",
+                    exchange="NFO",
+                    segment="OPT",
+                )
+            )
+        return out
+
+    def margin_breakdown(self) -> dict[str, Decimal]:
+        """Where the margin number comes from (ADR-01 step 4).
+
+        ``reserved`` — the declared worst-case loss of each open *defined-risk*
+        structure. That is the number the strategy itself declares and the risk
+        budget enforces, so paper and live finally agree about what is at risk.
+
+        ``notional`` — the old sell-side notional sum, kept where no capped
+        number exists: undefined-risk structures (a short straddle's risk is not
+        15,000; only a margin model knows what it is, and this platform has
+        none) and positions belonging to no open structure.
+
+        ``unattributed`` — a defined-risk structure that declared no number.
+        Its notional is reported separately rather than mixed into ``reserved``,
+        so the gap is visible instead of absorbed.
+
+        ``total`` is the sum of the three: what :attr:`total_margin_used` calls
+        margin, and always ≥ the reserved figure.
+        """
+        reserved = ZERO
+        notional = ZERO
+        unattributed = ZERO
+
+        covered: set[str] = set()
+        for structure in self.get_open_structures():
+            legs = [
+                pos for pos in structure.legs
+                if pos.status == PositionStatus.OPEN
+            ]
+            covered.update(pos.position_id for pos in legs)
+
+            declared = getattr(structure, "declared_max_loss_inr", None)
+            defined = bool(getattr(structure, "is_defined_risk", True))
+
+            if defined and declared is not None:
+                reserved += Decimal(str(declared))
+                continue
+
+            short_notional = sum(
+                (pos.entry_price * Decimal(str(pos.total_quantity))
+                 for pos in legs if pos.is_short),
+                ZERO,
+            )
+            if defined:
+                # Declared risk that should be capped but carries no number.
+                unattributed += short_notional
+            else:
+                notional += short_notional
+
+        # Positions that belong to no open structure (orphans after a manual
+        # intervention, or a rehydrated book). Never silently dropped.
+        for pos in self._positions.values():
+            if pos.position_id in covered:
+                continue
+            if pos.status == PositionStatus.OPEN and pos.is_short:
+                notional += pos.entry_price * Decimal(str(pos.total_quantity))
+
+        return {
+            "reserved": reserved,
+            "notional": notional,
+            "unattributed": unattributed,
+            "total": reserved + notional + unattributed,
+        }
+
     @property
     def total_margin_used(self) -> Decimal:
-        """Approximate margin used (sum of sell-side notional values)."""
-        margin = ZERO
-        for pos in self._positions.values():
-            if pos.status == PositionStatus.OPEN and pos.is_short:
-                margin += pos.entry_price * Decimal(str(pos.total_quantity))
-        return margin
+        """Risk capital currently committed by the open book.
+
+        Defined-risk structures reserve their declared worst-case loss; anything
+        without one falls back to sell-side notional. See
+        :meth:`margin_breakdown` for the components.
+        """
+        return self.margin_breakdown()["total"]
 
     # ------------------------------------------------------------------
     # Validation

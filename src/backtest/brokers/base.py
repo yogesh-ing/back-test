@@ -26,6 +26,8 @@ __all__ = [
     "BrokerOrderBase",
     "BrokerOrderId",
     "BrokerOrder",
+    "BrokerPosition",
+    "BrokerPositionUnavailable",
     "MarginInfo",
     "ORDER_STATUSES",
     "STATUS_UNAUTHENTICATED",
@@ -203,6 +205,56 @@ class BrokerOrder:
 
 
 @dataclass(frozen=True)
+class BrokerPosition:
+    """One netted position, as the venue reports it (ADR-03 §3).
+
+    Deliberately a *broker* view, not ours: a position line is keyed by
+    contract and signed quantity, with no knowledge of structures, legs or
+    strategies. Reconciliation compares this against the internal book; it
+    must never be built by asking the internal book what it holds.
+
+    ``net_quantity`` is **signed** — positive long, negative short — because
+    that is what makes a diff meaningful: a long 75 that the platform thinks is
+    short 75 is a real disagreement, not two matching rows.
+    """
+
+    symbol: str
+    net_quantity: int
+    average_price: float | None = None
+    product: str = ""
+    exchange: str = ""
+    segment: str = ""
+
+    @property
+    def is_long(self) -> bool:
+        return self.net_quantity > 0
+
+    @property
+    def is_short(self) -> bool:
+        return self.net_quantity < 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "symbol": self.symbol,
+            "net_quantity": self.net_quantity,
+            "average_price": self.average_price,
+            "product": self.product,
+            "exchange": self.exchange,
+            "segment": self.segment,
+        }
+
+
+class BrokerPositionUnavailable(RuntimeError):
+    """The venue cannot report positions right now.
+
+    A distinct exception on purpose (ADR-03 §2.1): "I could not ask" must never
+    be confused with "I asked and there is nothing". The first is UNVERIFIED and
+    keeps the book unproven; the second is evidence. Reconciliation treats this
+    as a reason to withhold trust, never as an empty position list.
+    """
+
+
+@dataclass(frozen=True)
 class MarginInfo:
     """Margin requirement for a prospective order (pre-trade check)."""
 
@@ -230,6 +282,14 @@ class BrokerOrderBase(ABC):
     * ``cancel_order(order)``             → cancel one open order
     * ``get_order_book()``                → every order the broker knows
     * ``calculate_order_margin(order)``   → pre-trade margin check
+    * ``get_positions()``                 → netted positions (ADR-03; optional)
+
+    ``get_positions()`` is the one surface a broker may legitimately lack, so it
+    is **not** abstract: the default raises
+    :class:`BrokerPositionUnavailable`, which reconciliation reports as
+    UNVERIFIED. An auth-only or dry-run venue says so instead of pretending it
+    holds nothing — an invented empty book would silently "reconcile" a real
+    position out of existence.
     """
 
     broker_name: str = "unnamed"
@@ -260,6 +320,17 @@ class BrokerOrderBase(ABC):
     @abstractmethod
     def get_order_book(self) -> list[BrokerOrder]:
         """Every order the broker currently knows for this session."""
+
+    def get_positions(self) -> list[BrokerPosition]:
+        """Netted positions as the venue reports them (ADR-03 §2.1).
+
+        The default is a refusal, not an empty list: a broker that cannot answer
+        must be distinguishable from one that holds nothing.
+        """
+        raise BrokerPositionUnavailable(
+            f"{getattr(self, 'broker_name', 'broker')} does not expose positions; "
+            "reconciliation will report UNVERIFIED until it does"
+        )
 
     @abstractmethod
     def calculate_order_margin(self, order: BrokerOrder) -> MarginInfo:

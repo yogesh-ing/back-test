@@ -155,6 +155,15 @@ class TradeIntent:
         builders (V1 leaves it at ``0``).
     strategy_name:
         The strategy that generated the original view (for logging / audit).
+    declared_max_loss_inr:
+        Worst-case loss for the **whole structure as booked**, including its
+        quantity (ADR-01). Comes from the strategy's ExitPlan; ``None`` means
+        the strategy declared no number — for a defined-risk structure that is
+        a contract violation the risk budget refuses, not something to guess.
+    is_defined_risk:
+        ``True`` when the loss is capped by construction (bought wings, long
+        premium) and ``False`` when it is capped only by a stop. The two are
+        charged to separate risk pools, so this must travel with the intent.
     metadata:
         Arbitrary extra data (e.g. Greeks estimates, selector choices).
     """
@@ -166,6 +175,8 @@ class TradeIntent:
     estimated_premium: Decimal = Decimal("0")
     estimated_margin: Decimal = Decimal("0")
     strategy_name: str = ""
+    declared_max_loss_inr: Decimal | None = None
+    is_defined_risk: bool = True
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:

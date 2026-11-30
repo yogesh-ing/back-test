@@ -40,6 +40,38 @@ per_runner:
   max_lots_per_trade: 10          # hard ceiling; strategy menus may only narrow
   max_order_value_inr: 200000     # worst-case premium outlay per opening trade
 
+# ---------------------------------------------------------------------------
+# Portfolio (cumulative) risk budget — ADR-01 (docs/adr/ADR-01-risk-budget.md)
+# ---------------------------------------------------------------------------
+# per_trade_max_loss_inr above judges ONE opening trade. This block judges
+# them all together: the sum of (declared max loss x lots) over the open book,
+# charged to two separate pools so a defined-risk condor and an undefined-risk
+# strangle cannot consume each other's room.
+#
+# ABSOLUTE rupees, deliberately — a budget that auto-inflates with equity
+# would silently grow before the drawdown data exists to justify it.
+#
+#   mode: off      -> budget computed nowhere
+#         shadow   -> computed and journalled, nothing refused  (start here)
+#         enforce  -> a breach refuses the opening
+#
+# Wired into the Pre-Trade Risk Gate (ADR-01 §5 step 5): the gate, the engine
+# and the dashboard all ask this one rulebook, over the account-wide book
+# (options/account_book.py) rather than one runner's positions. `shadow` stays
+# the shipped mode until a paper week has been observed — flip to `enforce` in
+# a reviewed diff, never from the UI.
+#
+# Sizing: 150000 / 22500 = ~6 concurrent defined-risk structures; the
+# per-expiry cap below binds first in practice.
+# ---------------------------------------------------------------------------
+portfolio:
+  mode: shadow
+  max_loss_in_flight_inr: 150000     # total worst-case loss across open structures
+  max_structures_per_expiry: 4       # per (underlying, expiry)
+  pools:
+    defined_risk_pct: 100            # of max_loss_in_flight_inr
+    undefined_risk_pct: 40           # naked strangle / theta: own, smaller pool
+
 # Structure entitlement per mode (plan §6.1): what this account/mode may
 # trade at all. The strategy requests; this list permits. Anything not
 # listed is refused by the Risk Gate with STRUCTURE_NOT_PERMITTED.

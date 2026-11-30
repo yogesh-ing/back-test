@@ -1336,6 +1336,26 @@ class LiveOptionBrokerAdapter:
 
     is_live_adapter: bool = True
 
+    def get_positions(self) -> Any:
+        """Delegate to the venue gateway — reconciliation's only external truth.
+
+        ADR-03 §2.1: when the gateway cannot report positions this raises
+        :class:`BrokerPositionUnavailable`, which reconciliation records as
+        UNVERIFIED. It must never return an empty list, because "no answer"
+        and "no position" are the two facts this whole slice exists to keep
+        apart.
+        """
+        from backtest.brokers.base import BrokerPositionUnavailable
+
+        gateway = getattr(self.trader, "broker", None)
+        getter = getattr(gateway, "get_positions", None)
+        if not callable(getter):
+            raise BrokerPositionUnavailable(
+                f"live gateway {type(gateway).__name__} exposes no get_positions(); "
+                "reconciliation cannot verify the book"
+            )
+        return getter()
+
     def __init__(
         self,
         *,

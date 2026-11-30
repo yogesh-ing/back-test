@@ -2530,6 +2530,53 @@ class RunnerInstanceRecord(Base):
     )
 
 
+class OptionQuarantineRecord(Base):
+    """Positions the venue holds that no structure explains (ADR-03 §2.3).
+
+    Append-only, and resolved by a human only. The reconciler writes here and
+    never adopts an unknown position into the book: adoption would invent a
+    cost basis, and auto-closing would trade a bookkeeping mismatch into a real
+    loss. A row is closed by :meth:`OptionQuarantineStore.resolve`, method
+    ``resolved_by``, never by the reconciler.
+
+    ``last_seen_utc`` is a heartbeat, not a correction — it moves while the
+    same episode persists, which is why this table can stay append-only in
+    substance (state changes are recorded, not overwritten).
+    """
+
+    __tablename__ = "option_quarantine"
+
+    quarantine_id: Mapped[str] = mapped_column(
+        String(40), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    broker: Mapped[str] = mapped_column(String(32), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    net_quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    source: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'timer'")
+    )
+    first_seen_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_seen_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    state: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'open'")
+    )
+    resolved_by: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    resolved_at_utc: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        Index("ix_option_quarantine_state_symbol", "state", "symbol"),
+    )
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return (
+            f"OptionQuarantineRecord({self.symbol} {self.net_quantity:+d} "
+            f"state={self.state})"
+        )
+
+
 class OptionOpenStructureRecord(Base):
     """First-class relational row for open/carried Option structures (Ticket D1)."""
 
