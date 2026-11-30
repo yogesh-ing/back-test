@@ -391,6 +391,15 @@ any UI user or only live-unlocked? Target time-to-flat SLA?
 
 ---
 
+## Review pack
+
+The plans for architecture review live in [`docs/plans/`](plans/options-hardening-review-pack.md) — one document per feature,
+a consistent template (evidence → design → rollout → acceptance → risks → decisions needed), and a
+single ranked list of the decisions awaiting sign-off. ADRs remain the decision record for anything
+touching the order path; the pack links to them rather than paraphrasing.
+
+---
+
 ## Dependency map and suggested order
 
 ```
