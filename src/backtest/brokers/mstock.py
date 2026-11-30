@@ -47,6 +47,8 @@ from backtest.brokers.base import (
     STATUS_EXPIRING_SOON,
     STATUS_UNAUTHENTICATED,
     BrokerAuthBase,
+    BrokerPosition,
+    BrokerPositionUnavailable,
     BrokerOrder,
     BrokerOrderBase,
     BrokerOrderId,
@@ -70,6 +72,10 @@ _ORDER_PLACEMENT_PATH = "/openapi/typea/orders/regular"
 _ORDER_PATH_TEMPLATE = "/openapi/typea/orders/regular/"
 _ORDER_BOOK_PATH = "/openapi/typea/orders"
 _ORDER_MARGIN_PATH = "/openapi/typea/margins/orders"
+#: Portfolio positions (ADR-03). Overridable per deployment via the class
+#: attribute ``positions_path`` — the TypeA portfolio surface has moved once
+#: already, and a wrong path must be a config fix, not a release.
+_POSITIONS_PATH = "/openapi/typea/portfolio/positions"
 
 # mStock option chain endpoints (options PRD P1.3/P1.4).
 _OPTION_CHAIN_MASTER_PATH = "/openapi/typea/getoptionchainmaster/{exchange_id}"
@@ -124,6 +130,47 @@ _MAX_MESSAGE_LEN = 200
 
 class _MStockAuthError(Exception):
     """mStock rejected the request (bad credentials, bad TOTP, error payload)."""
+
+
+def _first_present(row: dict, *keys: str) -> Any:
+    """First non-empty value among ``keys`` (broker field names drift)."""
+    for key in keys:
+        value = row.get(key)
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def _position_from_row(row: dict) -> "BrokerPosition | None":
+    """Best-effort :class:`BrokerPosition` from one portfolio row.
+
+    Returns ``None`` when the row carries no contract or no numeric quantity —
+    a malformed row is skipped, never coerced to zero. Coercing to zero would
+    read as "flat" and reconcile a real position out of the book.
+    """
+    symbol = _first_present(row, "tradingsymbol", "trading_symbol", "symbol")
+    raw_qty = _first_present(row, "netqty", "net_quantity", "net", "quantity", "qty")
+    if not symbol or raw_qty in (None, ""):
+        return None
+    try:
+        net_quantity = int(float(raw_qty))
+    except (TypeError, ValueError):
+        return None
+    raw_price = _first_present(
+        row, "avgnetprice", "average_price", "avg_price", "averageprice", "price"
+    )
+    try:
+        average_price = float(raw_price) if raw_price is not None else None
+    except (TypeError, ValueError):
+        average_price = None
+    return BrokerPosition(
+        symbol=str(symbol),
+        net_quantity=net_quantity,
+        average_price=average_price,
+        product=str(_first_present(row, "product", "producttype", "product_type") or ""),
+        exchange=str(_first_present(row, "exchange", "exch") or ""),
+        segment=str(_first_present(row, "segment", "seg") or ""),
+    )
 
 
 class MStockOrderError(RuntimeError):
@@ -1225,6 +1272,45 @@ class MStockBroker(BrokerAuthBase, BrokerOrderBase):
     def get_order_book(self) -> list[BrokerOrder]:
         """Every order mStock currently knows — ``GET /openapi/typea/orders``."""
         return [self._order_from_row(row) for row in self._fetch_order_rows()]
+
+    #: Path for :meth:`get_positions`; a deployment may override the class attr.
+    positions_path: str = _POSITIONS_PATH
+
+    def get_positions(self) -> list[BrokerPosition]:
+        """Netted positions — the venue's view, for reconciliation (ADR-03).
+
+        Field names are read leniently (``netqty`` / ``net`` / ``quantity`` …)
+        for the same reason :meth:`_order_from_row` is lenient: the archived
+        reference documents endpoints, not row schemas, and a rename on the
+        broker's side must not read as "flat".
+
+        Raises :class:`BrokerPositionUnavailable` for anything that is not a
+        readable position list — including auth and transport failures — because
+        reconciliation must never mistake "could not ask" for "holds nothing".
+        """
+        try:
+            token = self._require_session()
+            payload = self._request("GET", self.positions_path, token)
+        except Exception as exc:  # noqa: BLE001 — one signal for the reconciler
+            raise BrokerPositionUnavailable(
+                f"mStock positions unavailable ({type(exc).__name__}: {exc})"
+            ) from exc
+        if isinstance(payload, dict):
+            payload = payload.get("data", payload.get("positions"))
+        if payload is None:
+            return []
+        if not isinstance(payload, list):
+            raise BrokerPositionUnavailable(
+                f"mStock positions response was not a list ({type(payload).__name__})"
+            )
+        positions: list[BrokerPosition] = []
+        for row in payload:
+            if not isinstance(row, dict):
+                continue
+            parsed = _position_from_row(row)
+            if parsed is not None:
+                positions.append(parsed)
+        return positions
 
     def poll_fill(self, broker_order_id: Any) -> dict[str, Any] | None:
         """Poll one order's fill — for :class:`BrokerFillProvider` (ticket #8).

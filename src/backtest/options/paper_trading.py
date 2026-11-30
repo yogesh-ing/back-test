@@ -1782,6 +1782,59 @@ class OptionPaperBroker:
             if p.status == PositionStatus.OPEN
         )
 
+    def get_positions(self) -> list[Any]:
+        """The paper book, in the broker's shape (ADR-03 §3).
+
+        Netted per contract, signed — the same view a venue would report, so
+        reconciliation can run against paper without a special case. A long 75
+        and a short 75 of one contract net to flat here exactly as they would
+        at a real broker; the legs still exist as positions, and the structure
+        book is where that detail lives.
+        """
+        from backtest.brokers.base import BrokerPosition
+
+        netted: dict[str, list[Any]] = {}
+        for position in self._positions.values():
+            if position.status != PositionStatus.OPEN:
+                continue
+            netted.setdefault(str(position.trading_symbol), []).append(position)
+
+        out: list[Any] = []
+        for symbol, legs in netted.items():
+            net_quantity = sum(
+                int(leg.total_quantity) * (1 if str(leg.side).upper() == "BUY" else -1)
+                for leg in legs
+            )
+            if net_quantity == 0:
+                continue
+            # Average price of the side actually held. Netting a sell against a
+            # buy and calling the difference an average produces a number no
+            # venue reports (a 75@30 long with 25@50 sold is still a 30 average).
+            held_side = "BUY" if net_quantity > 0 else "SELL"
+            held = [
+                leg for leg in legs
+                if str(leg.side).upper() == held_side
+            ]
+            held_units = sum(int(leg.total_quantity) for leg in held)
+            weighted = (
+                sum(leg.entry_price * int(leg.total_quantity) for leg in held)
+                if held_units
+                else None
+            )
+            out.append(
+                BrokerPosition(
+                    symbol=symbol,
+                    net_quantity=net_quantity,
+                    average_price=(
+                        float(weighted) / held_units if weighted is not None else None
+                    ),
+                    product="PAPER",
+                    exchange="NFO",
+                    segment="OPT",
+                )
+            )
+        return out
+
     def margin_breakdown(self) -> dict[str, Decimal]:
         """Where the margin number comes from (ADR-01 step 4).
 

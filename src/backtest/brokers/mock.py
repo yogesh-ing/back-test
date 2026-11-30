@@ -33,6 +33,7 @@ from backtest.brokers.base import (
     BrokerOrder,
     BrokerOrderBase,
     BrokerOrderId,
+    BrokerPosition,
     MarginInfo,
 )
 
@@ -174,6 +175,16 @@ class MockBroker(BrokerAuthBase, BrokerOrderBase):
 
     def get_order_book(self) -> list[BrokerOrder]:
         return list(self._orders)
+
+    def get_positions(self) -> list[BrokerPosition]:
+        """A dry-run venue holds nothing — and says so rather than guessing.
+
+        Returning an empty list (not raising) is deliberate: this broker *can*
+        answer, and the answer is genuinely "no positions". A venue that cannot
+        answer raises :class:`BrokerPositionUnavailable` instead, so the two
+        cases stay distinguishable.
+        """
+        return []
 
     def calculate_order_margin(self, order: BrokerOrder) -> MarginInfo:
         return MarginInfo(initial_margin=0.0, maintenance_margin=0.0, is_funded=True)
