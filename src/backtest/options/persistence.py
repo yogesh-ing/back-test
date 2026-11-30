@@ -136,6 +136,15 @@ class StructurePersistence:
             row.realized_pnl = ZERO
             row.legs = {
                 "items": [_leg_to_dict(leg) for leg in structure.legs],
+                # Risk travels with the structure (ADR-01 §2.1) so the budget
+                # can be rebuilt from the book after a restart. Stored in the
+                # existing JSON column on purpose: a migration would be needed
+                # for two scalars that are only ever read with the legs, and
+                # rows written before this change simply carry no "risk" key.
+                "risk": {
+                    "declared_max_loss_inr": structure.declared_max_loss_inr,
+                    "is_defined_risk": structure.is_defined_risk,
+                },
             }
         logger.info(
             "[options-persist] saved open structure %s (%s on %s)",
@@ -212,6 +221,13 @@ class StructurePersistence:
             expiry=row.expiry,
             opened_at=opened_at or now_utc(),
         )
+        risk = (row.legs or {}).get("risk") or {}
+        structure.declared_max_loss_inr = (
+            float(risk["declared_max_loss_inr"])
+            if risk.get("declared_max_loss_inr") is not None
+            else None
+        )
+        structure.is_defined_risk = bool(risk.get("is_defined_risk", True))
         items = (row.legs or {}).get("items", [])
         structure.legs = [
             _dict_to_leg(

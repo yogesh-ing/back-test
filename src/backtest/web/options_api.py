@@ -380,7 +380,13 @@ def _execute_trade(payload: dict[str, Any]) -> dict[str, Any]:
     """The G1.1 flow: view → chain → strikes → intent → risk → broker."""
     from backtest.strategy.intent import Direction, MarketView
     from backtest.options.expiry_policy import NearestExpiryPolicy
-    from backtest.options.margin import MarginCalculator, PreTradeRiskCheck
+    from dataclasses import replace as _replace
+
+    from backtest.options.execution_gate import (
+        PreTradeRiskGate,
+        StructureNotAllowedError,
+    )
+    from backtest.options.margin import MarginCalculator
 
     structure, option_type = _structure_registry()[payload["structure_type"]]
     underlying = payload["underlying"]
@@ -439,27 +445,48 @@ def _execute_trade(payload: dict[str, Any]) -> dict[str, Any]:
     if payload["quantity"] > 1:
         intent = _scale_intent(intent, payload["quantity"])
 
-    # 4. Pre-trade risk check (position count + loss cap + notional caps).
-    #    For V1's four debit structures the true max loss is the net premium
-    #    paid, so the loss cap is checked against the premium margin — the
-    #    full short-notional ``net_margin`` is a real-world margin figure,
-    #    not a loss proxy. The broker's own InsufficientMarginError remains
-    #    the hard cash guard at execution.
+    # 4. Pre-trade risk — the ONE gate (ADR-01 step 5).
+    #    This used to run its own rulebook (a fixed 10-position /
+    #    10 %-of-capital ladder) that disagreed with the engine's, so the
+    #    dashboard and a strategy could reach opposite verdicts on the same
+    #    book. It is now the same ``PreTradeRiskGate`` the bridge calls, over
+    #    the same book, so "what the operator may do" and "what the strategy
+    #    may do" are one answer.
+    #
+    #    A debit structure's worst case IS the premium paid, so that is
+    #    declared here — the booked structure then carries its risk and the
+    #    aggregate budget can charge for it. A credit structure declares
+    #    nothing from this path (geometry owns that number); shadow mode
+    #    records the gap as RISK_UNATTRIBUTED instead of hiding it.
     premiums = {leg.trading_symbol: _leg_quote_price(quotes, leg) for leg in intent.legs}
     margin_result = MarginCalculator().calculate_structure_margin(
         intent, premiums, float(spot), lot_size=intent.legs[0].lot_size
     )
-    risk = PreTradeRiskCheck(capital=float(broker.capital)).check(
-        margin_required=margin_result.premium_margin,
-        current_margin_used=float(broker.total_margin_used),
-        current_positions=len(broker.get_open_positions()),
-        trade_notional=sum(
-            float(premiums.get(leg.trading_symbol, 0.0)) * leg.total_quantity
-            for leg in intent.legs
-        ),
-    )
-    if not risk.allowed:
-        return {"rejected": True, "reason": risk.reason}
+    declared: float | None = None
+    if float(margin_result.premium_margin) > 0:
+        declared = float(margin_result.premium_margin)
+        intent = _replace(intent, declared_max_loss_inr=Decimal(str(declared)))
+
+    gate = PreTradeRiskGate(mode="paper")
+    gate.attach_book(broker)
+    try:
+        gate.check_opening(
+            intent.structure_type,
+            quantity=payload["quantity"],
+            worst_case_loss_inr=declared,
+            order_value_inr=sum(
+                float(premiums.get(leg.trading_symbol, 0.0)) * leg.total_quantity
+                for leg in intent.legs
+            ),
+            underlying=intent.view.underlying,
+            expiry=intent.expiry,
+            declared_max_loss_inr=declared,
+            is_defined_risk=bool(getattr(intent, "is_defined_risk", True)),
+        )
+    except StructureNotAllowedError as exc:
+        # Coded refusal — the same reason vocabulary a soak counts on the
+        # engine path, so the two paths are comparable in the journal.
+        return {"rejected": True, "reason": exc.reason, "detail": exc.detail}
 
     # 5. Execute on the paper book (atomic multi-leg).
     positions = broker.execute_structure(intent, quotes)
@@ -580,6 +607,14 @@ def register_options_routes(app: Flask) -> None:
                     "gross_realized_pnl": gross_realized,
                     "total_fees_paid": fees_paid,
                     "margin_used": float(broker.total_margin_used),
+                    # How the margin number is composed (ADR-01 step 4):
+                    # reserved = declared worst-case loss of capped structures,
+                    # notional = undefined-risk fallback, unattributed = a
+                    # capped structure that declared no number.
+                    "margin_breakdown": {
+                        key: float(value)
+                        for key, value in broker.margin_breakdown().items()
+                    },
                     "statutory_fees": float(broker.total_statutory_fees_paid),
                     "total_costs": float(broker.total_costs_paid),
                     "open_position_count": len(open_positions),
@@ -614,7 +649,19 @@ def register_options_routes(app: Flask) -> None:
             logger.exception("[options] trade execution failed")
             return jsonify({"error": f"execution failed: {exc}"}), 500
         if result.get("rejected"):
-            return jsonify({"error": result["reason"], "rejected": True}), 400
+            # ``error`` carries the stable code a soak counts on; ``detail``
+            # carries the numbers behind it (ADR-01 step 5 refusals are
+            # arithmetic — "₹135,000 used + ₹22,500 requested > ₹150,000").
+            return (
+                jsonify(
+                    {
+                        "error": result["reason"],
+                        "rejected": True,
+                        "detail": result.get("detail"),
+                    }
+                ),
+                400,
+            )
         return jsonify(result), 201
 
     # ------------------------------------------------------------------
@@ -767,6 +814,14 @@ def _structure_to_dict(s: Any) -> dict[str, Any]:
         "underlying": s.underlying,
         "expiry": str(s.expiry) if s.expiry else None,
         "leg_count": len(s.legs),
+        # What this structure risks (ADR-01): the declared worst-case loss and
+        # whether it is capped by construction or only by a stop.
+        "declared_max_loss_inr": (
+            float(s.declared_max_loss_inr)
+            if getattr(s, "declared_max_loss_inr", None) is not None
+            else None
+        ),
+        "is_defined_risk": bool(getattr(s, "is_defined_risk", True)),
         "total_entry_cost": float(s.total_entry_cost),
         "total_unrealized_pnl": float(s.total_unrealized_pnl),
         "legs": [_position_to_dict(leg) for leg in s.legs],

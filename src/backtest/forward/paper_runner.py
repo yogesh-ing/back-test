@@ -68,6 +68,7 @@ from backtest.data.sources_policy import (
 )
 from backtest.data.universe import get_universe_symbols
 from backtest.forward.options_bridge import OptionsBridge
+from backtest.options.account_book import get_account_book
 from backtest.simulator.engine_loop import OrderQueue, run_engine_loop
 from backtest.simulator.enums import OrderSide, OrderType, TimeInForce
 from backtest.simulator.execution import OrderExecutor, free_executor
@@ -1557,6 +1558,7 @@ class StrategyRunner:
                 self._chain_source = "synthetic"
                 self._chain_released = False
                 self.feed_state = FEED_STATE_SYNTHETIC
+            resolved_account_book = get_account_book(config.mode)
             try:
                 resolved_opt_broker = option_broker
                 fee_calc = CommissionCalculator.for_broker("zerodha")
@@ -1624,6 +1626,10 @@ class StrategyRunner:
                     fee_calculator=fee_calc,
                     on_halt=self._on_option_execution_halt,
                     timeframe=config.timeframe,
+                    # ADR-01: every runner of a mode shares one account book, so
+                    # the cumulative budget sees all open structures, not just
+                    # this runner's single one.
+                    account_book=resolved_account_book,
                 )
                 self.options_bridge.entry_bucket_timeframe = config.timeframe
             except Exception:
@@ -1638,6 +1644,14 @@ class StrategyRunner:
                 except Exception:  # noqa: BLE001
                     pass
                 raise
+            # Registered only once the bridge (and therefore the broker) exists,
+            # keyed by instance_id so a restart replaces this runner's entry
+            # instead of adding a second one.
+            resolved_account_book.register(
+                self.options_bridge.option_broker,
+                runner_id=self.instance_id,
+                label=self.config.name,
+            )
             self.options_bridge.runner_id = self.instance_id
             self.options_bridge.runner_name = self.config.name
             self.options_bridge.runner_running = False
@@ -2488,7 +2502,31 @@ class StrategyRunner:
                         pass
             self.status = STATUS_STOPPED
             self._sync_bridge_runner_state()
+            # ADR-01: hand the account book its slot back — but only when this
+            # runner holds nothing. A stopped runner with an open structure is
+            # still real risk, and the budget must never stop seeing it.
+            self._deregister_account_book_if_flat()
             logger.info("Runner %s stopped", self.instance_id[:8])
+
+    def _deregister_account_book_if_flat(self) -> None:
+        """Leave the shared book only when there is no risk left to report."""
+        bridge = self.options_bridge
+        if bridge is None:
+            return
+        try:
+            if bridge.option_broker.get_open_structures():
+                logger.info(
+                    "Runner %s stopped holding %d structure(s) — kept in the "
+                    "account book so the risk budget still counts them",
+                    self.instance_id[:8],
+                    len(bridge.option_broker.get_open_structures()),
+                )
+                return
+        except Exception:  # noqa: BLE001 — book-keeping must never block stop
+            return
+        get_account_book(self.config.mode).unregister(
+            bridge.option_broker, runner_id=self.instance_id
+        )
 
     def flatten_all(self, reason: str = "emergency_flatten") -> int:
         """Market-exit every open position at last known price. Returns count."""

@@ -56,6 +56,7 @@ import os
 import time
 from collections import deque
 from datetime import date, datetime, timedelta, timezone
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any, Deque, Iterable, Optional
 
@@ -286,6 +287,9 @@ class OptionsBridge:
         capital: float,
         expression: Optional[dict[str, Any]] = None,
         option_broker: Optional[OptionPaperBroker] = None,
+        # ADR-01: the account-wide book the risk gate judges the aggregate
+        # over. ``None`` keeps a runner's budget scoped to its own broker.
+        account_book: Optional[Any] = None,
         quote_provider: Optional[Any] = None,
         allowed_structures: Optional[Iterable[str]] = None,
         bar_cadence_seconds: Optional[float] = None,
@@ -377,6 +381,23 @@ class OptionsBridge:
             allowed_structures=self.allowed_structures,
             fee_calculator=fee_calculator,
         )
+        # ADR-01 step 5: the gate must judge the *aggregate*, so it needs the
+        # book. Constructed above (before the broker existed), attached here.
+        self.account_book = account_book
+        if self.risk_gate is not None:
+            # A runner holds one structure, so its own broker is a book of one.
+            # When the runner hands in the account-wide book, the budget judges
+            # every runner on it instead (ADR-01 step 5, finding 2). The runner
+            # registers itself — it is the only thing that knows its id, and so
+            # the only thing that can deregister it.
+            if account_book is not None:
+                # Register here as well as in the runner: a caller that hands in
+                # an account book must never leave the gate reading an empty
+                # one, because an empty book permits everything.
+                account_book.register(self.option_broker)
+            self.risk_gate.attach_book(
+                account_book if account_book is not None else self.option_broker
+            )
         # Policy-gated feed construction (2026-09-30). This used to answer
         # ``quote_provider=None`` with a fresh Black-Scholes book AND attach a
         # generated chain to ANY provider that lacked a generator surface —
@@ -2914,6 +2935,20 @@ class OptionsBridge:
         if quantity > 1:
             intent = self._scale_intent(intent, quantity)
 
+        # ADR-01: the structure must carry the risk it was authorised for.
+        # ``max_loss_inr`` in the ExitPlan is per unit, so the booked figure
+        # scales with the lots actually sent — a 3-lot condor risks 3x and the
+        # budget must never reserve 1x. ``is_defined_risk`` comes from the
+        # builder (bought wings cap the loss; a short straddle does not).
+        declared = getattr(self._strict_exit_plan, "max_loss_inr", None)
+        intent = replace(
+            intent,
+            declared_max_loss_inr=(
+                Decimal(str(declared)) * quantity if declared is not None else None
+            ),
+            is_defined_risk=bool(getattr(structure, "is_defined_risk", True)),
+        )
+
         self._validate_entry_intent(intent)
         self._gate_check_at_entry(intent, structure_type)
 
@@ -3138,6 +3173,17 @@ class OptionsBridge:
             quantity=int(self.expression.get("quantity", 1) or 1),
             worst_case_loss_inr=worst,
             order_value_inr=float(gross_buy),
+            # ADR-01 step 5 — the intent's own risk, so the aggregate is judged
+            # on what the booked structure will actually carry (declared loss,
+            # lots included, and the expiry this entry concentrates in).
+            underlying=str(getattr(intent.view, "underlying", "") or ""),
+            expiry=getattr(intent, "expiry", None),
+            declared_max_loss_inr=(
+                float(intent.declared_max_loss_inr)
+                if getattr(intent, "declared_max_loss_inr", None) is not None
+                else None
+            ),
+            is_defined_risk=bool(getattr(intent, "is_defined_risk", True)),
         )
         self._check_take_profit_fee_floor(intent, leg_quotes, net)
 
@@ -3824,6 +3870,10 @@ class OptionsBridge:
             legs=legs,
             expiry=intent.expiry,
             strategy_name=intent.strategy_name,
+            # Scaling rebuilds the intent; risk that was already attached must
+            # survive (the declared figure is scaled by the caller, not here).
+            declared_max_loss_inr=intent.declared_max_loss_inr,
+            is_defined_risk=intent.is_defined_risk,
             metadata=intent.metadata,
         )
 
