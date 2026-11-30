@@ -171,6 +171,11 @@ timeout, a duplicate submit, or a half-seen reconnect. P&L cannot be trusted if 
 flat} and never a half structure; a synthetic unknown position is quarantined, not adopted; a 4-leg
 live-path test proves wings-first + rollback.
 
+**Architecture:** [`docs/adr/ADR-03-order-lifecycle.md`](adr/ADR-03-order-lifecycle.md) — reconciliation
+diffs and classifies but never repairs; quarantine lives in the DB; the ledger is a query over
+`orders`/`fills`, not a second writer; and the prerequisite is a broker `get_positions()` surface that
+does not exist yet (`brokers/base.py:261` only has `get_order_book()`).
+
 **Depends on:** nothing. **Effort:** L · **Risk:** medium — it touches the code path that places
 orders, so it needs replay/dry-run coverage first.
 
@@ -337,6 +342,11 @@ works" is unfalsifiable. It's also what makes live promotion a decision instead 
 **Done when:** a paper session produces all three streams; `edge_after_costs` reconciles to the
 broker's realized P&L within a stated tolerance; a query answers "why didn't it enter at 10:12" from
 persisted rows alone.
+
+**Architecture:** [`docs/adr/ADR-04-evidence-ledger.md`](adr/ADR-04-evidence-ledger.md) — three
+streams (decisions / fills / outcomes) through one bounded-queue writer off the trading thread; stream A
+hooks the pre-trade gate, which ADR-01 turned into a value precisely so this would be cheap; versioning
+is stamped automatically; retention is 90 days + a JSONL export.
 
 **Depends on:** nothing (A can ship alone in a day). **Effort:** M/L · **Risk:** low.
 
