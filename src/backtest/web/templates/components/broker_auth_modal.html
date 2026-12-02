@@ -36,6 +36,11 @@
           <input id="broker-auth-password" class="input" type="password" autocomplete="current-password" placeholder="Enter password">
         </div>
         <div id="broker-auth-credentials-error" class="broker-auth-error" role="alert"></div>
+        {# Dhan single-step: TOTP alongside client ID + PIN (generateAccessToken takes all three) #}
+        <div id="broker-auth-totp-oneline" class="broker-auth-field broker-auth-totp-oneline" hidden>
+          <label for="broker-auth-totp-code-oneline" id="broker-auth-totp-oneline-label">TOTP</label>
+          <input id="broker-auth-totp-code-oneline" class="input" type="text" maxlength="6" inputmode="numeric" pattern="[0-9]*" placeholder="6-digit authenticator code" autocomplete="one-time-code">
+        </div>
         <button id="broker-auth-login-btn" class="btn btn-primary btn-block" type="button">
           <span class="broker-auth-btn-text">Login</span>
           <span class="broker-auth-spinner" hidden></span>

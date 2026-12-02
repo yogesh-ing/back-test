@@ -171,10 +171,17 @@ def verify_totp() -> tuple:
 
     Body: ``{totp_code, broker?}`` — ``broker`` targets a specific broker's
     pending flow (multi-broker); omitted keeps the single-broker behaviour.
+
+    For single-step brokers (Dhan): body may also include ``username`` and
+    ``password`` (client ID + PIN) when no prior login step parked them — the
+    broker's verify_totp uses them directly to call generateAccessToken.
     """
     data = request.get_json(silent=True) or {}
     code = _string_field(data, "totp_code")
     broker_name = _string_field(data, "broker")
+    username = _string_field(data, "username")
+    password = data.get("password")
+    password = password if isinstance(password, str) and password else None
     if code is None:
         return (
             jsonify({"success": False, "message": "totp_code is required", "expires_at": ""}),
@@ -185,7 +192,9 @@ def verify_totp() -> tuple:
         from backtest.brokers.session_manager import UnknownBrokerError
 
         try:
-            result = get_session_manager().verify_totp(code, broker_name=broker_name)
+            result = get_session_manager().verify_totp(
+                code, broker_name=broker_name, username=username, password=password
+            )
         except UnknownBrokerError as exc:
             return jsonify({"success": False, "message": str(exc), "expires_at": ""}), 400
         verified = bool(result.get("success"))

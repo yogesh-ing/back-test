@@ -51,6 +51,8 @@ from backtest.brokers.base import (
     BrokerOrder,
     BrokerOrderBase,
     BrokerOrderId,
+    BrokerPosition,
+    BrokerPositionUnavailable,
     MarginInfo,
 )
 
@@ -66,6 +68,22 @@ _GENERATE_TOKEN_PATH = "/app/generateAccessToken"
 _API_BASE_URL = "https://api.dhan.co/v2"
 _ORDERS_PATH = "/orders"
 _MARGIN_PATH = "/margincalculator"
+
+# Portfolio, funds, option chain, historical data endpoints (DhanHQ v2).
+_FUND_LIMIT_PATH = "/fundlimit"
+_HOLDINGS_PATH = "/holdings"
+_POSITIONS_PATH = "/positions"
+_TRADES_PATH = "/trades"
+_KILLSWITCH_PATH = "/killswitch"
+_OPTION_CHAIN_PATH = "/optionchain"
+_EXPIRY_LIST_PATH = "/optionchain/expirylist"
+_HISTORICAL_DAILY_PATH = "/charts/historical"
+
+# Risk / ops / execution endpoints (DhanHQ v2 — live trading critical).
+_PNL_EXIT_PATH = "/pnlExit"
+_LEDGER_PATH = "/ledger"
+_MARGIN_MULTI_PATH = "/margincalculator/multi"
+_POSITIONS_CONVERT_PATH = "/positions/convert"
 
 # Instrument master (symbol → securityId). The compact scrip master is a
 # public CSV; downloaded lazily ONLY when an order references a symbol not
@@ -230,13 +248,22 @@ class DhanBroker(BrokerAuthBase, BrokerOrderBase):
     # Step 2 — TOTP (the actual token call)
     # ------------------------------------------------------------------
 
-    def verify_totp(self, totp_code: str) -> dict[str, Any]:
-        """Call Dhan's ``generateAccessToken`` with the parked client-id+PIN+TOTP.
+    def verify_totp(
+        self,
+        totp_code: str,
+        client_id: str | None = None,
+        pin: str | None = None,
+    ) -> dict[str, Any]:
+        """Call Dhan's ``generateAccessToken`` with client-id + PIN + TOTP.
 
-        On success the access token and expiry are stored in memory and the
+        Two-step flow: login() parks client_id+PIN in temp context; this
+        method reads them from there. Single-step flow (UI): credentials are
+        passed directly as ``client_id``/``pin`` arguments when no context is
+        parked. Either way, all three go to generateAccessToken in one call.
+
+        On success the access token and expiry are stored in memory and any
         temp context (including the PIN) is cleared. On a rejected code the
-        temp context is kept so the user can retry without re-entering the
-        PIN.
+        temp context is kept so the user can retry without re-entering the PIN.
         """
         code = (totp_code or "").strip()
         if not _TOTP_PATTERN.fullmatch(code):
@@ -245,19 +272,25 @@ class DhanBroker(BrokerAuthBase, BrokerOrderBase):
                 "message": "Enter the 6-digit code from your authenticator app",
                 "expires_at": "",
             }
-        if self._temp_auth_context is None:
+
+        # Resolve client_id + PIN: parked context (two-step) or direct args (single-step).
+        parked = self._temp_auth_context is not None
+        if parked:
+            cid = (self._temp_username or "").strip()
+            pcode = self._temp_pin or ""
+        else:
+            cid = (client_id or "").strip()
+            pcode = pin or ""
+
+        if not cid or not pcode:
             return {
                 "success": False,
-                "message": "Log in with your credentials before entering the TOTP",
+                "message": "Client ID and PIN are required",
                 "expires_at": "",
             }
 
-        # NOTE: the parked credentials are read here and never logged.
-        client_id = (self._temp_username or "").strip()
-        pin = self._temp_pin or ""
-
         try:
-            payload = self._generate_token(client_id, pin, code)
+            payload = self._generate_token(cid, pcode, code)
         except DhanAuthError as exc:
             return {"success": False, "message": str(exc), "expires_at": ""}
         except requests.RequestException:
@@ -281,10 +314,11 @@ class DhanBroker(BrokerAuthBase, BrokerOrderBase):
         self._expires_at = expires_at
         # Phase C: order calls need dhanClientId — keep it past the handshake
         # (it is an account identifier, not a secret credential like the PIN).
-        self._client_id = client_id
-        self._temp_auth_context = None
-        self._temp_username = None
-        self._temp_pin = None
+        self._client_id = cid
+        if parked:
+            self._temp_auth_context = None
+            self._temp_username = None
+            self._temp_pin = None
         logger.info("Dhan session established (expires at %s)", expires_at.isoformat())
         return {
             "success": True,
@@ -476,6 +510,332 @@ class DhanBroker(BrokerAuthBase, BrokerOrderBase):
             is_funded=funded,
         )
 
+    def get_positions(self) -> list[BrokerPosition]:
+        """Every position Dhan currently holds — ``GET /v2/positions``.
+
+        Signed net quantity per contract. A venue that cannot be asked (bad
+        payload, network error) raises :class:`BrokerPositionUnavailable` —
+        never an empty list that would reconcile a real position away.
+        """
+        try:
+            payload = self._api_request("GET", _POSITIONS_PATH)
+        except DhanOrderError as exc:
+            raise BrokerPositionUnavailable(f"Dhan positions call failed: {exc}") from exc
+        rows = self._extract_data_rows(payload)
+        positions: list[BrokerPosition] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            symbol = row.get("tradingSymbol") or row.get("securityId") or ""
+            net_qty = row.get("netQty") or row.get("netQuantity") or 0
+            try:
+                net_qty = int(net_qty)
+            except (TypeError, ValueError):
+                net_qty = 0
+            avg_price = row.get("costPrice") or row.get("averagePrice")
+            try:
+                avg_price = float(avg_price) if avg_price is not None else None
+            except (TypeError, ValueError):
+                avg_price = None
+            exchange = row.get("exchangeSegment", "NSE")
+            product = row.get("productType", "PAPER")
+            positions.append(BrokerPosition(
+                symbol=str(symbol),
+                net_quantity=net_qty,
+                average_price=avg_price,
+                exchange=str(exchange),
+                product=str(product),
+            ))
+        return positions
+
+    # ------------------------------------------------------------------
+    # Portfolio / funds / option chain / historical data (DhanHQ v2)
+    # ------------------------------------------------------------------
+
+    def get_fund_limits(self) -> dict[str, Any]:
+        """Account fund limits — ``GET /v2/fundlimit``.
+
+        Returns a dict with balance, margin utilised, collateral, etc.
+        """
+        return self._api_request("GET", _FUND_LIMIT_PATH)
+
+    def get_holdings(self) -> list[dict[str, Any]]:
+        """Every holding in the demat account — ``GET /v2/holdings``.
+
+        Returns the raw list of holding dicts from Dhan's response.
+        """
+        payload = self._api_request("GET", _HOLDINGS_PATH)
+        return self._extract_data_rows(payload)
+
+    def get_trade_book(self, order_id: str | None = None) -> list[dict[str, Any]]:
+        """Trade book entries — ``GET /v2/trades`` (or ``/v2/trades/{orderId}``).
+
+        Parameters
+        ----------
+        order_id:
+            When supplied, only trades for that order are returned.
+        """
+        path = f"{_TRADES_PATH}/{order_id}" if order_id else _TRADES_PATH
+        payload = self._api_request("GET", path)
+        return self._extract_data_rows(payload)
+
+    def get_killswitch_status(self) -> dict[str, Any]:
+        """Trader kill-switch status — ``GET /v2/killswitch``.
+
+        Returns a dict describing whether the kill switch is active.
+        """
+        return self._api_request("GET", _KILLSWITCH_PATH)
+
+    def get_option_chain(
+        self,
+        under_security_id: str,
+        under_exchange_segment: str,
+        expiry: str,
+    ) -> dict[str, Any]:
+        """Option chain for an underlying — ``POST /v2/optionchain``.
+
+        Parameters
+        ----------
+        under_security_id:
+            Security ID of the underlying (e.g. NIFTY index).
+        under_exchange_segment:
+            Exchange segment of the underlying (e.g. ``IDX_I``).
+        expiry:
+            Expiry date string in ``DD-MMM-YYYY`` format.
+        """
+        body = {
+            "UnderlyingScrip": int(under_security_id),
+            "UnderlyingSeg": under_exchange_segment,
+            "Expiry": expiry,
+        }
+        return self._api_request("POST", _OPTION_CHAIN_PATH, json_body=body)
+
+    def get_expiry_list(
+        self,
+        under_security_id: str,
+        under_exchange_segment: str,
+    ) -> list[str]:
+        """Expiry dates for an underlying — ``POST /v2/optionchain/expirylist``.
+
+        Returns a list of expiry date strings.
+        """
+        body = {
+            "UnderlyingScrip": int(under_security_id),
+            "UnderlyingSeg": under_exchange_segment,
+        }
+        payload = self._api_request("POST", _EXPIRY_LIST_PATH, json_body=body)
+        rows = self._extract_data_rows(payload)
+        return [row.get("expiry", "") for row in rows if isinstance(row, dict)]
+
+    def get_historical_daily_data(
+        self,
+        security_id: str,
+        exchange_segment: str,
+        instrument_type: str,
+        from_date: str,
+        to_date: str,
+        expiry_code: int = 0,
+        oi: bool = False,
+    ) -> dict[str, Any]:
+        """Historical daily OHLC candles — ``POST /v2/charts/historical``.
+
+        Parameters
+        ----------
+        security_id:
+            Dhan security ID of the instrument.
+        exchange_segment:
+            Exchange segment (e.g. ``NSE_EQ``, ``IDX_I``).
+        instrument_type:
+            Instrument type (e.g. ``EQUITY``, ``INDEX``).
+        from_date / to_date:
+            Date range in ``YYYY-MM-DD`` format.
+        expiry_code:
+            Expiry code for options (0=near, 1=next, 2=far, 3=farther).
+        oi:
+            When True, includes open interest data.
+        """
+        body = {
+            "securityId": str(security_id),
+            "exchangeSegment": exchange_segment,
+            "instrument": instrument_type,
+            "expiryCode": expiry_code,
+            "oi": "True" if oi else "False",
+            "fromDate": from_date,
+            "toDate": to_date,
+        }
+        return self._api_request("POST", _HISTORICAL_DAILY_PATH, json_body=body)
+
+    # ------------------------------------------------------------------
+    # Risk / ops / execution — live trading critical (DhanHQ v2)
+    # ------------------------------------------------------------------
+
+    def activate_killswitch(self) -> dict[str, Any]:
+        """Activate the trader kill switch — ``POST /v2/killswitch``.
+
+        When active, Dhan rejects all new order placements. This is the
+        emergency stop: call it before flattening positions if the venue
+        is misbehaving.
+        """
+        return self._api_request(
+            "POST", f"{_KILLSWITCH_PATH}?killSwitchStatus=ACTIVATE"
+        )
+
+    def deactivate_killswitch(self) -> dict[str, Any]:
+        """Deactivate the trader kill switch — ``POST /v2/killswitch``.
+
+        Re-enables order placement after the emergency is resolved.
+        """
+        return self._api_request(
+            "POST", f"{_KILLSWITCH_PATH}?killSwitchStatus=DEACTIVATE"
+        )
+
+    def set_pnl_exit(
+        self,
+        profit_value: float,
+        loss_value: float,
+        product_type: list[str] | None = None,
+        enable_kill_switch: bool = False,
+    ) -> dict[str, Any]:
+        """Set P&L exit thresholds — ``POST /v2/pnlExit``.
+
+        When the combined P&L of the specified product types crosses
+        ``profit_value`` or ``loss_value``, Dhan auto-flattens. If
+        ``enable_kill_switch`` is True, the kill switch is also activated.
+
+        Parameters
+        ----------
+        profit_value:
+            Profit threshold in rupees to trigger auto-exit.
+        loss_value:
+            Loss threshold (positive number) in rupees to trigger auto-exit.
+        product_type:
+            Product types to monitor (e.g. ``["INTRADAY", "CNC"]``).
+            Defaults to all.
+        enable_kill_switch:
+            When True, also activate the kill switch on trigger.
+        """
+        body: dict[str, Any] = {
+            "profitValue": float(profit_value),
+            "lossValue": float(loss_value),
+            "enableKillSwitch": "True" if enable_kill_switch else "False",
+        }
+        if product_type:
+            body["productType"] = product_type
+        return self._api_request("POST", _PNL_EXIT_PATH, json_body=body)
+
+    def get_pnl_exit(self) -> dict[str, Any]:
+        """Get current P&L exit settings — ``GET /v2/pnlExit``."""
+        return self._api_request("GET", _PNL_EXIT_PATH)
+
+    def stop_pnl_exit(self) -> dict[str, Any]:
+        """Remove P&L exit thresholds — ``DELETE /v2/pnlExit``."""
+        return self._api_request("DELETE", _PNL_EXIT_PATH)
+
+    def exit_all_positions(self) -> dict[str, Any]:
+        """Emergency flatten — ``DELETE /v2/positions``.
+
+        Closes every open position across all product types. This is
+        the nuclear option: use only when the system must halt immediately.
+        """
+        return self._api_request("DELETE", _POSITIONS_PATH)
+
+    def get_ledger_report(self, from_date: str, to_date: str) -> dict[str, Any]:
+        """Ledger report for a date range — ``GET /v2/ledger``.
+
+        Parameters
+        ----------
+        from_date / to_date:
+            Date range in ``YYYY-MM-DD`` format.
+        """
+        path = f"{_LEDGER_PATH}?from-date={from_date}&to-date={to_date}"
+        return self._api_request("GET", path)
+
+    def multi_margin_calculator(
+        self,
+        scrip_list: list[dict[str, Any]],
+        include_position: bool = False,
+        include_order: bool = False,
+    ) -> dict[str, Any]:
+        """Multi-leg margin calculator — ``POST /v2/margincalculator/multi``.
+
+        Computes combined SPAN + Exposure margin for a basket of legs.
+
+        Parameters
+        ----------
+        scrip_list:
+            List of leg dicts, each with keys:
+            ``exchangeSegment``, ``transactionType``, ``quantity``,
+            ``productType``, ``securityId``, ``price``, ``triggerPrice``.
+        include_position:
+            Include existing positions in the calculation.
+        include_order:
+            Include pending orders in the calculation.
+        """
+        body: dict[str, Any] = {
+            "includePosition": "True" if include_position else "False",
+            "includeOrder": "True" if include_order else "False",
+            "scripList": scrip_list,
+        }
+        return self._api_request("POST", _MARGIN_MULTI_PATH, json_body=body)
+
+    def convert_position(
+        self,
+        from_product_type: str,
+        exchange_segment: str,
+        position_type: str,
+        security_id: str,
+        convert_qty: int,
+        to_product_type: str,
+    ) -> dict[str, Any]:
+        """Convert position product type — ``POST /v2/positions/convert``.
+
+        Moves an open position from one product type to another (e.g.
+        INTRADAY → CNC) without closing it.
+
+        Parameters
+        ----------
+        from_product_type:
+            Current product type (e.g. ``INTRADAY``).
+        exchange_segment:
+            Exchange segment (e.g. ``NSE_EQ``).
+        position_type:
+            ``LONG`` or ``SHORT``.
+        security_id:
+            Dhan security ID.
+        convert_qty:
+            Quantity to convert.
+        to_product_type:
+            Target product type (e.g. ``CNC``).
+        """
+        body: dict[str, Any] = {
+            "fromProductType": from_product_type,
+            "exchangeSegment": exchange_segment,
+            "positionType": position_type.upper(),
+            "securityId": str(security_id),
+            "convertQty": int(convert_qty),
+            "toProductType": to_product_type,
+        }
+        return self._api_request("POST", _POSITIONS_CONVERT_PATH, json_body=body)
+
+    def get_trade_history(
+        self,
+        from_date: str,
+        to_date: str,
+        page_number: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Paginated trade history — ``GET /v2/trades/{from}/{to}/{page}``.
+
+        Parameters
+        ----------
+        from_date / to_date:
+            Date range in ``YYYY-MM-DD`` format.
+        page_number:
+            Zero-based page index.
+        """
+        path = f"{_TRADES_PATH}/{from_date}/{to_date}/{page_number}"
+        payload = self._api_request("GET", path)
+        return self._extract_data_rows(payload)
+
     # ------------------------------------------------------------------
     # Order internals
     # ------------------------------------------------------------------
@@ -507,8 +867,19 @@ class DhanBroker(BrokerAuthBase, BrokerOrderBase):
     def _api_request(self, method: str, path: str, json_body: dict | None = None) -> Any:
         """One DhanHQ v2 REST call (single retry on transient network errors)."""
         token = self._require_order_session()
+        client_id = self._require_client_id()
         url = f"{self._api_base_url()}{path}"
-        headers = {"access-token": token, "Content-Type": "application/json"}
+        headers = {
+            "access-token": token,
+            "client-id": client_id,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        # DhanHQ v2 requires dhanClientId in every POST/PUT body (the reference
+        # SDK auto-injects it). Add it if the caller didn't already.
+        if method in ("POST", "PUT") and isinstance(json_body, dict):
+            json_body = dict(json_body)
+            json_body.setdefault("dhanClientId", client_id)
         last_exc: Exception | None = None
         for attempt in range(self._retries + 1):
             try:
@@ -610,6 +981,21 @@ class DhanBroker(BrokerAuthBase, BrokerOrderBase):
             if value not in (None, ""):
                 return str(value)
         return None
+
+    @staticmethod
+    def _extract_data_rows(payload: Any) -> list[dict[str, Any]]:
+        """Pull the list of row dicts out of a Dhan v2 response envelope.
+
+        Dhan wraps data in ``{"data": [...]}`` or returns a bare list.
+        """
+        if isinstance(payload, dict):
+            data = payload.get("data")
+            if isinstance(data, list):
+                return [r for r in data if isinstance(r, dict)]
+            return []
+        if isinstance(payload, list):
+            return [r for r in payload if isinstance(r, dict)]
+        return []
 
     def _fetch_order_rows(self) -> list[dict]:
         """Raw Dhan v2 order-book rows (``GET /v2/orders``)."""

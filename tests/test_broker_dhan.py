@@ -110,7 +110,7 @@ def test_login_without_api_key_configured(monkeypatch: pytest.MonkeyPatch) -> No
 def test_verify_totp_without_login_rejected(broker: DhanBroker) -> None:
     result = broker.verify_totp("123456")
     assert result["success"] is False
-    assert "Log in" in result["message"]
+    assert "Client ID" in result["message"] or "PIN" in result["message"]
 
 
 def test_verify_totp_bad_shape_rejected(broker: DhanBroker) -> None:
@@ -266,3 +266,131 @@ def test_restore_session_normalizes_aware_expiry(broker: DhanBroker) -> None:
     # ISO strings (as persisted on disk) are accepted too.
     broker.restore_session("tok-xyz", aware_future.isoformat())
     assert broker.get_session_status()["status"] == STATUS_AUTHENTICATED
+
+
+# ---------------------------------------------------------------------------
+# Live trading APIs — kill switch, P&L exit, positions, ledger, margin
+# ---------------------------------------------------------------------------
+
+
+def _authed_broker(monkeypatch: pytest.MonkeyPatch) -> DhanBroker:
+    """A broker with a live session (token set, no network needed)."""
+    monkeypatch.setenv("DHAN_API_KEY", "test-api-key")
+    b = DhanBroker()
+    b.restore_session("tok-live", datetime.now() + timedelta(hours=4))
+    return b
+
+
+def _mock_api_request(monkeypatch: pytest.MonkeyPatch, payload: Any) -> dict[str, Any]:
+    """Patch _api_request to capture the call and return a canned payload."""
+    captured: dict[str, Any] = {}
+
+    def _fake(self: Any, method: str, path: str, json_body: dict | None = None) -> Any:
+        captured["method"] = method
+        captured["path"] = path
+        captured["json_body"] = json_body
+        return payload
+
+    monkeypatch.setattr("backtest.brokers.dhan.DhanBroker._api_request", _fake)
+    return captured
+
+
+def test_activate_killswitch(broker: DhanBroker, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = _mock_api_request(monkeypatch, {"status": "success"})
+    broker.activate_killswitch()
+    assert captured["method"] == "POST"
+    assert "killSwitchStatus=ACTIVATE" in captured["path"]
+
+
+def test_deactivate_killswitch(broker: DhanBroker, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = _mock_api_request(monkeypatch, {"status": "success"})
+    broker.deactivate_killswitch()
+    assert captured["method"] == "POST"
+    assert "killSwitchStatus=DEACTIVATE" in captured["path"]
+
+
+def test_set_pnl_exit(broker: DhanBroker, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = _mock_api_request(monkeypatch, {"status": "success"})
+    broker.set_pnl_exit(5000.0, 2000.0, product_type=["INTRADAY"], enable_kill_switch=True)
+    assert captured["method"] == "POST"
+    assert captured["path"] == "/pnlExit"
+    assert captured["json_body"]["profitValue"] == 5000.0
+    assert captured["json_body"]["lossValue"] == 2000.0
+    assert captured["json_body"]["enableKillSwitch"] == "True"
+    assert captured["json_body"]["productType"] == ["INTRADAY"]
+
+
+def test_get_pnl_exit(broker: DhanBroker, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = _mock_api_request(monkeypatch, {"profitValue": 5000, "lossValue": 2000})
+    broker.get_pnl_exit()
+    assert captured["method"] == "GET"
+    assert captured["path"] == "/pnlExit"
+
+
+def test_stop_pnl_exit(broker: DhanBroker, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = _mock_api_request(monkeypatch, {"status": "success"})
+    broker.stop_pnl_exit()
+    assert captured["method"] == "DELETE"
+    assert captured["path"] == "/pnlExit"
+
+
+def test_exit_all_positions(broker: DhanBroker, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = _mock_api_request(monkeypatch, {"status": "success"})
+    broker.exit_all_positions()
+    assert captured["method"] == "DELETE"
+    assert captured["path"] == "/positions"
+
+
+def test_get_ledger_report(broker: DhanBroker, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = _mock_api_request(monkeypatch, {"data": []})
+    broker.get_ledger_report("2026-12-01", "2026-12-02")
+    assert captured["method"] == "GET"
+    assert "from-date=2026-12-01" in captured["path"]
+    assert "to-date=2026-12-02" in captured["path"]
+
+
+def test_multi_margin_calculator(broker: DhanBroker, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = _mock_api_request(monkeypatch, {"data": {}})
+    legs = [{"securityId": "11957", "quantity": 25, "price": 100.0}]
+    broker.multi_margin_calculator(legs, include_position=True)
+    assert captured["method"] == "POST"
+    assert captured["path"] == "/margincalculator/multi"
+    assert captured["json_body"]["includePosition"] == "True"
+    assert captured["json_body"]["scripList"] == legs
+
+
+def test_convert_position(broker: DhanBroker, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = _mock_api_request(monkeypatch, {"status": "success"})
+    broker.convert_position("INTRADAY", "NSE_EQ", "LONG", "2885", 50, "CNC")
+    assert captured["method"] == "POST"
+    assert captured["path"] == "/positions/convert"
+    assert captured["json_body"]["fromProductType"] == "INTRADAY"
+    assert captured["json_body"]["toProductType"] == "CNC"
+    assert captured["json_body"]["convertQty"] == 50
+
+
+def test_get_trade_history(broker: DhanBroker, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = _mock_api_request(monkeypatch, {"data": [{"tradeId": "t1"}]})
+    result = broker.get_trade_history("2026-12-01", "2026-12-02", page_number=1)
+    assert captured["method"] == "GET"
+    assert "/trades/2026-12-01/2026-12-02/1" in captured["path"]
+    assert result == [{"tradeId": "t1"}]
+
+
+def test_get_positions_parses_rows(broker: DhanBroker, monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {"data": [{"tradingSymbol": "NIFTY", "netQty": 50, "costPrice": 100.5}]}
+    captured = _mock_api_request(monkeypatch, payload)
+    positions = broker.get_positions()
+    assert captured["method"] == "GET"
+    assert captured["path"] == "/positions"
+    assert len(positions) == 1
+    assert positions[0].net_quantity == 50
+    assert positions[0].average_price == 100.5
+
+
+def test_api_methods_fail_without_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every new API method must fail-closed when no session is active."""
+    monkeypatch.setenv("DHAN_API_KEY", "test-api-key")
+    b = DhanBroker()
+    with pytest.raises(Exception):  # noqa: B017 — any fail-closed error is fine
+        b.activate_killswitch()

@@ -571,12 +571,30 @@ class BrokerSessionManager:
                 self._ui_active = self._normalize(broker.broker_name) or self._ui_active
             return broker.login(username, password)
 
-    def verify_totp(self, totp_code: str, broker_name: str | None = None) -> dict[str, Any]:
-        """Delegate TOTP step; on success reset THAT broker's expiry cycle."""
+    def verify_totp(
+        self,
+        totp_code: str,
+        broker_name: str | None = None,
+        username: str | None = None,
+        password: str | None = None,
+    ) -> dict[str, Any]:
+        """Delegate TOTP step; on success reset THAT broker's expiry cycle.
+
+        For single-step brokers (Dhan): when ``username``/``password`` are
+        supplied (no prior login step parked them), they are passed through to
+        the broker's verify_totp which uses them directly to call
+        generateAccessToken(client_id + PIN + TOTP in one call).
+        """
         with self._lock:
             broker = self._resolve(broker_name)
             key = self._normalize(broker.broker_name) or "unnamed"
-            result = broker.verify_totp(totp_code)
+            # Single-step brokers (Dhan): generateAccessToken takes client_id +
+            # PIN + TOTP in one call. Pass parked/direct credentials through.
+            # Other brokers keep the classic (totp_code only) signature.
+            if broker.broker_name == "dhan" and (username or password):
+                result = broker.verify_totp(totp_code, client_id=username, pin=password)
+            else:
+                result = broker.verify_totp(totp_code)
         if result.get("success"):
             with self._lock:
                 self._expiring_soon_flags[key] = False

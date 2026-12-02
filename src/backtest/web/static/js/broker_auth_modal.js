@@ -57,6 +57,7 @@ const BrokerAuthUI = (() => {
     // remember-session-today toggles (credentials view + authenticated view)
     const rememberToggleCred = () => document.getElementById("broker-auth-remember-toggle");
     const rememberToggleAuth = () => document.getElementById("broker-auth-remember-toggle-auth");
+    const totpSingleStepInput = () => document.getElementById("broker-auth-totp-code-oneline");
     const rememberHint       = () => document.getElementById("broker-auth-remember-hint");
 
     // broker selector (2026-09-25): which broker's login flow to run.
@@ -72,7 +73,7 @@ const BrokerAuthUI = (() => {
     // only needs an entry here once it's registered server-side.
     const BROKER_FIELDS = {
         mstock: { display: "mStock", userLabel: "Username", userPlaceholder: "Enter username", passLabel: "Password" },
-        dhan:   { display: "Dhan", userLabel: "Client ID", userPlaceholder: "Enter Dhan client ID", passLabel: "PIN" },
+        dhan:   { display: "Dhan", userLabel: "Client ID", userPlaceholder: "Enter Dhan client ID", passLabel: "PIN", singleStepAuth: true },
         // Upstox is OAuth: step 1 takes the app's API key + secret (never the
         // user's Upstox password — that stays on upstox.com), and step 2 takes
         // the long authorization code, so the TOTP input must WIDEN for it.
@@ -152,6 +153,25 @@ const BrokerAuthUI = (() => {
             const lbl = passField.querySelector("label");
             if (lbl) lbl.textContent = f.passLabel;
         }
+        // Dhan single-step: show TOTP alongside Client ID + PIN
+        const totpOneline = document.getElementById("broker-auth-totp-oneline");
+        if (totpOneline) {
+            if (f.singleStepAuth) {
+                totpOneline.hidden = false;
+                const lbl = document.getElementById("broker-auth-totp-oneline-label");
+                if (lbl) lbl.textContent = (f.codeLabel || "TOTP");
+                const ti = document.getElementById("broker-auth-totp-code-oneline");
+                if (ti) {
+                    ti.placeholder = (f.codePlaceholder || "6-digit authenticator code");
+                    ti.setAttribute("maxlength", "6");
+                    ti.setAttribute("inputmode", "numeric");
+                    ti.setAttribute("pattern", "[0-9]*");
+                    ti.value = "";
+                }
+            } else {
+                totpOneline.hidden = true;
+            }
+        }
     }
 
     function currentBroker() {
@@ -215,7 +235,49 @@ const BrokerAuthUI = (() => {
         const password = p.value;
 
         if (!username || !password) {
-            if (credError()) credError().textContent = "Username and password are required";
+            if (credError()) credError().textContent = "Client ID and PIN are required";
+            return;
+        }
+
+        const broker = brokerSelect() && brokerSelect().value;
+        const fields = (broker && BROKER_FIELDS[broker]) || null;
+
+        // Dhan single-step: generateAccessToken takes client_id + PIN + TOTP in
+        // one call. If TOTP is already typed, skip step 1 and verify directly.
+        if (fields && fields.singleStepAuth) {
+            const t = totpSingleStepInput();
+            const totp = t && t.value ? t.value.trim() : "";
+            if (!totp) {
+                if (credError()) credError().textContent = "Client ID, PIN, and 6-digit TOTP are required";
+                return;
+            }
+            // PRD: clear sensitive fields from the DOM immediately after click
+            p.value = "";
+            if (t) t.value = "";
+
+            setSpinner(loginBtn(), true);
+            if (credError()) credError().textContent = "";
+
+            try {
+                const result = await postJSON("/api/broker/verify-totp", {
+                    totp_code: totp,
+                    broker: broker,
+                    username: username,
+                    password: password,
+                });
+                if (result.success) {
+                    selectedBroker = broker;
+                    await refreshAndShowAuth();
+                } else {
+                    if (credError()) credError().textContent = result.message || "Login failed";
+                    setTitle(loginTitle());
+                    showView("credentials");
+                }
+            } catch (err) {
+                if (credError()) credError().textContent = "Connection error — please try again";
+            } finally {
+                setSpinner(loginBtn(), false);
+            }
             return;
         }
 
@@ -227,7 +289,6 @@ const BrokerAuthUI = (() => {
         if (credError()) credError().textContent = "";
 
         try {
-            const broker = brokerSelect() && brokerSelect().value;
             const result = await postJSON("/api/broker/login", { broker, username, password });
             if (result.success && result.requires_totp) {
                 selectedBroker = broker;

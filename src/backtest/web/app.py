@@ -17,6 +17,7 @@ import logging
 import os
 import sys
 import time
+from dotenv import load_dotenv
 from typing import Any
 
 from flask import Flask, g, jsonify, render_template, request
@@ -382,6 +383,7 @@ def create_app(
         ``0`` freezes it (manual stepping). ``None`` → ``$FORWARD_REPLAY_SPEED``
         → 1.0.
     """
+    load_dotenv()  # .env supplies DHAN_API_KEY, DHAN_CLIENT_ID, etc.
     configure_logging(log_level, log_file)
     if source == "mock_broker":
         # Gap-PRD P5: literal `--source mock_broker` — zero-credential
