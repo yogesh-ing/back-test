@@ -26,6 +26,8 @@ __all__ = [
     "BrokerOrderBase",
     "BrokerOrderId",
     "BrokerOrder",
+    "BrokerPosition",
+    "BrokerPositionUnavailable",
     "MarginInfo",
     "ORDER_STATUSES",
     "STATUS_UNAUTHENTICATED",
@@ -212,6 +214,35 @@ class MarginInfo:
     is_funded: bool = True
 
 
+@dataclass
+class BrokerPosition:
+    """One position the broker reports — signed net quantity per contract."""
+
+    symbol: str
+    net_quantity: int
+    average_price: float | None = None
+    exchange: str = "NSE"
+    product: str = "PAPER"
+    segment: str = ""
+
+    @property
+    def is_long(self) -> bool:
+        return self.net_quantity > 0
+
+    @property
+    def is_short(self) -> bool:
+        return self.net_quantity < 0
+
+
+class BrokerPositionUnavailable(RuntimeError):
+    """The broker could not be asked for its positions (UNVERIFIED).
+
+    Distinct from an empty list ("I asked, nothing"). Reconciliation must
+    treat these differently: an empty list is evidence; an unavailable
+    broker must not reconcile a real position out of existence.
+    """
+
+
 # ---------------------------------------------------------------------------
 # Order lifecycle contract (ticket P3.1)
 # ---------------------------------------------------------------------------
@@ -264,3 +295,19 @@ class BrokerOrderBase(ABC):
     @abstractmethod
     def calculate_order_margin(self, order: BrokerOrder) -> MarginInfo:
         """Margin the broker would require for ``order`` (without placing it)."""
+
+    @abstractmethod
+    def get_positions(self) -> list[BrokerPosition]:
+        """Every position the broker currently holds for this session.
+
+        Signed net quantity per contract — positive = long, negative = short.
+        Used by the ADR-03 reconciler to diff the venue book against our own.
+
+        The default implementation raises :class:`BrokerPositionUnavailable`
+        — a venue that never implemented the surface must say so, not answer
+        with an empty list that would reconcile a real position away.
+        """
+        raise BrokerPositionUnavailable(
+            f"{getattr(self, 'broker_name', self.__class__.__name__)}: "
+            "position surface unavailable (UNVERIFIED) — do not treat as empty"
+        )

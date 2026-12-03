@@ -494,3 +494,237 @@ def test_connection_error_propagates_without_retry_or_sleep(broker, monkeypatch)
     assert "reset" not in result["message"]  # no internals leaked
     assert len(calls) == 1  # transport error is login's generic path, not retried
     assert slept == []
+
+
+# ---------------------------------------------------------------------------
+# Portfolio / account / market-data — parity with Dhan broker
+# ---------------------------------------------------------------------------
+
+
+def _mock_get(monkeypatch, responses: dict[str, Any] | None = None, calls: list | None = None):
+    """Patch requests.get with per-endpoint canned responses.
+
+    ``responses`` maps a URL substring to a _FakeResponse or an Exception.
+    Every call is appended to ``calls`` as (url, params, headers).
+    """
+    responses = responses or {}
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        if calls is not None:
+            calls.append((url, params, dict(headers or {})))
+        for fragment, outcome in responses.items():
+            if fragment in url:
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+        return _FakeResponse(200, {"status": "success"})
+
+    monkeypatch.setattr("requests.get", fake_get)
+
+
+def _authed_broker(monkeypatch) -> MStockBroker:
+    """Return a broker with an active session (bypasses WebSocket init)."""
+    monkeypatch.setenv("MSTOCK_API_KEY", "test-api-key")
+    monkeypatch.setenv("MSTOCK_BASE_URL", "https://api.mstock.test")
+    br = MStockBroker()
+    br._session_token = FAKE_TOKEN
+    br._expires_at = datetime.now() + timedelta(hours=6)
+    return br
+
+
+def _authed_post(
+    monkeypatch,
+    responses: dict[str, Any] | None = None,
+    calls: list | None = None,
+):
+    """Patch requests.post so the authed broker's _request calls hit canned data."""
+    _mock_post(monkeypatch, responses, calls)
+
+
+def test_get_fund_limits(monkeypatch):
+    br = _authed_broker(monkeypatch)
+    get_calls: list = []
+    _mock_get(
+        monkeypatch,
+        {"fundsummary": _FakeResponse(200, {"availabelBalance": 100000.0})},
+        get_calls,
+    )
+    result = br.get_fund_limits()
+    assert result["availabelBalance"] == 100000.0
+    assert "fundsummary" in get_calls[0][0]
+
+
+def test_get_holdings(monkeypatch):
+    br = _authed_broker(monkeypatch)
+    get_calls: list = []
+    _mock_get(
+        monkeypatch,
+        {"holdings": _FakeResponse(200, {"data": [{"tradingsymbol": "RELIANCE"}]})},
+        get_calls,
+    )
+    result = br.get_holdings()
+    assert len(result) == 1
+    assert result[0]["tradingsymbol"] == "RELIANCE"
+    assert "holdings" in get_calls[0][0]
+
+
+def test_get_trade_book(monkeypatch):
+    br = _authed_broker(monkeypatch)
+    get_calls: list = []
+    _mock_get(
+        monkeypatch,
+        {"tradebook": _FakeResponse(200, {"data": [{"tradingsymbol": "NIFTY"}]})},
+        get_calls,
+    )
+    result = br.get_trade_book()
+    assert len(result) == 1
+    assert result[0]["tradingsymbol"] == "NIFTY"
+
+
+def test_get_historical_daily_data(monkeypatch):
+    br = _authed_broker(monkeypatch)
+    get_calls: list = []
+    _mock_get(
+        monkeypatch,
+        {"historical": _FakeResponse(200, {"data": [{"close": 150.0}]})},
+        get_calls,
+    )
+    result = br.get_historical_daily_data(
+        segment="nse_cm",
+        security_token="2885",
+        interval="1d",
+        from_date="2026-01-01",
+        to_date="2026-12-01",
+    )
+    assert result["data"][0]["close"] == 150.0
+    url, params, _ = get_calls[0]
+    assert "nse_cm" in url and "2885" in url and "1d" in url
+    assert params == {"from": "2026-01-01", "to": "2026-12-01"}
+
+
+def test_convert_position(monkeypatch):
+    br = _authed_broker(monkeypatch)
+    calls: list = []
+    _authed_post(
+        monkeypatch,
+        {"convertposition": _FakeResponse(200, {"status": "ok"})},
+        calls,
+    )
+    result = br.convert_position(
+        tradingsymbol="RELIANCE",
+        exchange="NSE",
+        transaction_type="BUY",
+        position_type="LONG",
+        quantity=10,
+        old_product="INTRADAY",
+        new_product="CNC",
+    )
+    assert result["status"] == "ok"
+    url, form_data, _ = calls[0]
+    assert "convertposition" in url
+    assert form_data["tradingsymbol"] == "RELIANCE"
+    assert form_data["old_product"] == "INTRADAY"
+    assert form_data["new_product"] == "CNC"
+
+
+def test_get_trade_history(monkeypatch):
+    br = _authed_broker(monkeypatch)
+    calls: list = []
+    _authed_post(
+        monkeypatch,
+        {"trades": _FakeResponse(200, {"data": [{"tradingsymbol": "INFY"}]})},
+        calls,
+    )
+    result = br.get_trade_history(from_date="2026-01-01", to_date="2026-12-01")
+    assert len(result) == 1
+    assert result[0]["tradingsymbol"] == "INFY"
+    url, form_data, _ = calls[0]
+    assert form_data["fromdate"] == "2026-01-01"
+    assert form_data["todate"] == "2026-12-01"
+
+
+def test_multi_margin_calculator(monkeypatch):
+    br = _authed_broker(monkeypatch)
+    calls: list = []
+    _authed_post(
+        monkeypatch,
+        {"CalculateBasket": _FakeResponse(200, {"total_margin": 50000.0})},
+        calls,
+    )
+    result = br.multi_margin_calculator(
+        scrip_list=[
+            {
+                "scriptcode": 2885,
+                "exch_id": "NSE",
+                "buy_sell_indi": "BUY",
+                "ord_qty": 10,
+                "ord_type": "MARKET",
+                "ord_product": "INTRADAY",
+            }
+        ],
+        include_position=False,
+    )
+    assert result["total_margin"] == 50000.0
+    url, form_data, _ = calls[0]
+    assert "CalculateBasket" in url
+    assert form_data["include_exist_pos"] == "false"
+
+
+def test_cancel_all_orders(monkeypatch):
+    br = _authed_broker(monkeypatch)
+    calls: list = []
+    _authed_post(
+        monkeypatch,
+        {"cancelall": _FakeResponse(200, {"status": "ok"})},
+        calls,
+    )
+    result = br.cancel_all_orders()
+    assert result["status"] == "ok"
+    assert "cancelall" in calls[0][0]
+
+
+def test_get_ohlc(monkeypatch):
+    br = _authed_broker(monkeypatch)
+    get_calls: list = []
+    _mock_get(
+        monkeypatch,
+        {"ohlc": _FakeResponse(200, {"data": [{"close": 2800.0}]})},
+        get_calls,
+    )
+    result = br.get_ohlc(["NSE:RELIANCE", "NFO:NIFTY"])
+    assert result["data"][0]["close"] == 2800.0
+    url, params, _ = get_calls[0]
+    assert params == [("i", "NSE:RELIANCE"), ("i", "NFO:NIFTY")]
+
+
+def test_new_methods_require_session(monkeypatch):
+    """Every new method fails cleanly without a session — no HTTP call."""
+    monkeypatch.setenv("MSTOCK_API_KEY", "test-api-key")
+    monkeypatch.setenv("MSTOCK_BASE_URL", "https://api.mstock.test")
+    br = MStockBroker()
+    from backtest.brokers.mstock import MStockOrderError
+
+    methods_that_need_session = [
+        lambda: br.get_fund_limits(),
+        lambda: br.get_holdings(),
+        lambda: br.get_trade_book(),
+        lambda: br.get_historical_daily_data("nse_cm", "2885", "1d", "2026-01-01", "2026-12-01"),
+        lambda: br.convert_position("RELIANCE", "NSE", "BUY", "LONG", 10, "MIS", "CNC"),
+        lambda: br.get_trade_history("2026-01-01", "2026-12-01"),
+        lambda: br.multi_margin_calculator([]),
+        lambda: br.cancel_all_orders(),
+        lambda: br.get_ohlc(["NSE:RELIANCE"]),
+    ]
+    for fn in methods_that_need_session:
+        with pytest.raises(MStockOrderError, match="no active mStock session"):
+            fn()
+
+
+def test_extract_data_rows_handles_envelope_and_list():
+    """_extract_data_rows pulls rows from both envelope and bare list."""
+    from backtest.brokers.mstock import MStockBroker
+
+    assert MStockBroker._extract_data_rows({"data": [{"a": 1}]}) == [{"a": 1}]
+    assert MStockBroker._extract_data_rows([{"b": 2}]) == [{"b": 2}]
+    assert MStockBroker._extract_data_rows({"no_data": True}) == []
+    assert MStockBroker._extract_data_rows(None) == []

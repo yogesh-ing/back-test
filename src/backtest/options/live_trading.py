@@ -64,7 +64,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any
 
-from backtest.brokers.base import BrokerOrder, BrokerOrderId
+from backtest.brokers.base import BrokerOrder, BrokerOrderId, BrokerPosition, BrokerPositionUnavailable
 from backtest.brokers.mstock import (
     MStockBroker,
     MStockOrderError,
@@ -1469,6 +1469,31 @@ class LiveOptionBrokerAdapter:
 
     def get_open_structures(self) -> list[StructurePosition]:
         return self.book.get_open_structures()
+
+    def get_positions(self) -> list[BrokerPosition]:
+        """Delegate to the venue broker; refuse if it cannot answer.
+
+        The reconciler needs the venue's own view of what is held. A broker
+        that never implemented the surface must say so (BrokerPositionUnavailable),
+        not answer with an empty list that would reconcile a real position away.
+        """
+        broker = getattr(self.trader, "broker", None)
+        if broker is None:
+            raise BrokerPositionUnavailable("live trader has no broker — position surface unavailable")
+        getter = getattr(broker, "get_positions", None)
+        if getter is None:
+            raise BrokerPositionUnavailable(
+                f"{getattr(broker, 'broker_name', broker.__class__.__name__)}: "
+                "position surface unavailable (UNVERIFIED)"
+            )
+        try:
+            return getter()
+        except BrokerPositionUnavailable:
+            raise
+        except Exception as exc:  # noqa: BLE001 — never half-report positions
+            raise BrokerPositionUnavailable(
+                f"live broker positions call failed: {exc}"
+            ) from exc
 
     def get_closed_structures(self) -> list[StructurePosition]:
         return self.book.get_closed_structures()

@@ -1,39 +1,34 @@
-"""Shadow-mode second depth feed: Upstox V3 beside the live mStock ladder.
+"""Shadow-mode multi-venue depth feeds: peer brokers beside the primary ladder.
 
-Built for item F of the 2026-11-08 Muhurat follow-up
-(``docs/OPTION-JUNK-ASK-INCIDENT-2026-11-08.md``). The books trade on mStock's
-WebSocket ladder, so a single bad offer — ₹493.65 on a put whose last trade was
-₹367.00 — stops a structure and nothing in the process can say "another broker
-disagrees". This module asks the second broker and writes down the answer.
+Built for the Upstox-primary migration (2026-12-02). The books trade on
+Upstox's WebSocket ladder, and Dhan + mStock run as observe-only witnesses
+that mirror the same contracts and record disagreements as ``shadow_diff``
+rows for after-market reconciliation.
 
 WHAT IT IS
 ----------
-One Upstox V3 ``full`` socket per underlying, subscribed to the same contracts
-mStock's hot ring holds, plus a slow loop that compares the two views and hands
-each comparison to the ``ENABLE_FEED`` recorder as a ``shadow_diff`` row. The
-Upstox packets themselves land in ``feed_upstox_<day>.jsonl`` because
-:mod:`backtest.data.upstox_ws_wrapper` records them on ingest.
+One shadow per (underlying, witness_venue) pair. Each shadow subscribes to
+the same contracts the primary's hot ring holds, using the witness broker's
+own WebSocket feed (``subscribe_tokens_ws`` / ``get_ws_quote``), and a slow
+loop compares the two views and hands each comparison to the ``ENABLE_FEED``
+recorder as a ``shadow_diff`` row.
+
+Witness venues are configured via ``SHADOW_VENUES`` (comma-separated,
+default ``dhan,mstock``). A venue that matches the primary is skipped (B5
+symmetric rule: a primary never mirrors itself).
 
 WHAT IT IS NOT
 --------------
-No gate of its own making, and not a price source: it has exactly one reader in
-the trading path — :meth:`LiveChainProvider.peer_l1`, which the quote seam asks
-before it believes a side of the book (the ``cross_broker_l1`` gate, item F
-promoted) — and that reader only ever gets the peer's own L1 numbers back.
-Nothing here can write into the mStock view, subscribe a token, or spend an HTTP
-quote request. The gate defaults to ``shadow`` and abstains whenever this module
-has no answer, so a second broker being logged out costs corroboration, never a
-trade. The architect's instruction still binds: thresholds from a session of
-these files rather than another hand-calibrated number
-(``tools/out/measure_cross_broker_band.py``). Inert unless ``ENABLE_FEED`` is on;
-with no Upstox session it stays a parked loop that opens its socket on the pass
-that first finds a token — a missing second broker costs one log line, never a
-trading halt.
+No gate of its own making, and not a price source: it has exactly one reader
+in the trading path — :meth:`LiveChainProvider.peer_l1`, which the quote seam
+asks before it believes a side of the book. That reader only ever gets the
+peer's own L1 numbers back. Nothing here can write into the primary view,
+subscribe a token on the primary, or spend an HTTP quote request. The gate
+defaults to ``shadow`` and abstains whenever no witness has an answer, so a
+second broker being logged out costs corroboration, never a trade.
 
-The one effect it has on the trading path is that it reads mStock through the
-same TTL-cached quote accessor the book uses, so a sweep can warm a cache entry
-the book would otherwise have fetched itself. It carries broker prices either
-way; it never invents one, and it never writes a price the book reads.
+Inert unless ``ENABLE_FEED`` is on; with no witness session it stays a parked
+loop that opens its socket on the pass that first finds a token.
 """
 
 from __future__ import annotations
@@ -43,7 +38,7 @@ import os
 import threading
 import time
 from datetime import date
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 from backtest.data.feed_depth_recorder import _scalar, record_shadow_diff
 
@@ -51,24 +46,48 @@ logger = logging.getLogger("backtest.data.cross_broker_shadow")
 
 #: Seconds between reconciliations of the subscription set and one diff sweep.
 DEFAULT_INTERVAL_S = 10.0
-#: Ceiling on contracts mirrored per underlying. mStock's ring is capped at 64
-#: tokens and Upstox's ``full`` feeder allows 2000 keys, so this only bounds the
-#: damage a misconfigured ring could do to the shadow socket.
+#: Ceiling on contracts mirrored per underlying.
 MAX_MIRRORED_KEYS = 120
-#: Settle before the first diff sweep: the socket needs to authorize, connect and
-#: receive a frame before a comparison means anything.
+#: Settle before the first diff sweep.
 _FIRST_SWEEP_DELAY_S = 8.0
-#: How often to re-ask Upstox's instrument master while the terms index is empty.
+#: How often to re-ask the witness's instrument master while the terms index is empty.
 _TERMS_RETRY_S = 300.0
 
-_ACTIVE: dict[str, "CrossBrokerShadow"] = {}
+#: Witness venues to mirror onto, comma-separated.  A venue matching the
+#: primary is automatically skipped (no self-mirror).
+SHADOW_VENUES_ENV = "SHADOW_VENUES"
+DEFAULT_SHADOW_VENUES = "dhan,mstock"
+
+#: underlying → {witness_venue → CrossBrokerShadow}
+_ACTIVE: dict[str, dict[str, "CrossBrokerShadow"]] = {}
 _ACTIVE_LOCK = threading.Lock()
 
 
-def _chain_of(broker: Any, underlying: str) -> list[Any]:
-    """Upstox's option contracts for ``underlying`` (instrument master, no session)."""
-    getter = getattr(broker, "get_option_chain", None)
-    return list(getter(underlying)) if callable(getter) else []
+# ---------------------------------------------------------------------------
+# Helpers (broker-agnostic)
+# ---------------------------------------------------------------------------
+
+
+def _venue(value: Any) -> str:
+    """Normalise a venue/source name the way the policy keys read."""
+    return str(value or "").strip().lower()
+
+
+def _venue_of(chain_provider: Any) -> str:
+    """The actual venue name of a chain provider."""
+    broker = getattr(chain_provider, "broker", None)
+    name = str(getattr(broker, "broker_name", "") or "").strip().lower()
+    if name and name != "unnamed":
+        return name
+    from backtest.data.feed_depth_recorder import _broker_word
+
+    return _broker_word(str(getattr(chain_provider, "source_name", "") or ""))
+
+
+def mirrors_itself(primary_venue: str, witness_venue: str) -> bool:
+    """B5 (symmetric): a primary never mirrors itself — in either direction."""
+    primary, witness = _venue(primary_venue), _venue(witness_venue)
+    return bool(primary) and primary == witness
 
 
 def _terms_key(contract: Any) -> Optional[tuple[date, int, str]]:
@@ -102,7 +121,7 @@ def _l1(row: Any) -> dict[str, Any]:
 
 
 def _delta(primary: dict[str, Any], secondary: dict[str, Any]) -> dict[str, Any]:
-    """Primary minus secondary for the side a fill would cross. Absent price → None."""
+    """Primary minus secondary for the side a fill would cross."""
     out: dict[str, Any] = {}
     for field in ("ltp", "bid", "ask"):
         try:
@@ -115,112 +134,75 @@ def _delta(primary: dict[str, Any], secondary: dict[str, Any]) -> dict[str, Any]
     return out
 
 
-#: The venue this module's mirror runs (its socket). The witness is always the
-#: PEER of the primary — never the primary itself (B5).
-MIRROR_VENUE = "upstox"
+def _shadow_venues(env: Optional[dict[str, str]] = None) -> list[str]:
+    """Parse ``SHADOW_VENUES`` into a list of venue names."""
+    source = os.environ if env is None else env
+    raw = source.get(SHADOW_VENUES_ENV, DEFAULT_SHADOW_VENUES)
+    return [v.strip().lower() for v in raw.split(",") if v.strip()]
 
 
-def _venue(value: Any) -> str:
-    """Normalise a venue/source name the way the policy keys read."""
-    return str(value or "").strip().lower()
-
-
-def mirrors_itself(primary_venue: str, witness_venue: str) -> bool:
-    """B5 (symmetric): a primary never mirrors itself — in either direction.
-
-    A witness that compares a venue with itself always reports agreement and
-    retires the doubt instead of answering it. The rule is an equality of
-    venue names, so it refuses ``mstock``/``mstock`` and ``upstox``/``upstox``
-    alike whichever side names the pair.
-    """
-    primary, witness = _venue(primary_venue), _venue(witness_venue)
-    return bool(primary) and primary == witness
-
-
-def _venue_of(chain_provider: Any) -> str:
-    """The actual venue name of a chain provider — B4: the label comes from the
-    broker that produced the rows (``source_name`` derives from
-    ``broker_name``); ``unknown`` when the provider names nobody."""
-    broker = getattr(chain_provider, "broker", None)
-    name = str(getattr(broker, "broker_name", "") or "").strip().lower()
-    if name and name != "unnamed":
-        return name
-    from backtest.data.feed_depth_recorder import _broker_word
-
-    return _broker_word(str(getattr(chain_provider, "source_name", "") or ""))
+# ---------------------------------------------------------------------------
+# The shadow
+# ---------------------------------------------------------------------------
 
 
 class CrossBrokerShadow:
-    """Mirror the primary venue's live option set on its peer and record the disagreement.
+    """Mirror the primary venue's live option set on one witness broker.
+
+    Uses the witness broker's own WebSocket infrastructure
+    (``subscribe_tokens_ws`` / ``get_ws_quote`` / ``ws_subscribed_tokens``)
+    rather than creating a separate socket.  This means the shadow shares
+    the broker's connection with any other consumer, which is correct: the
+    broker's WS feed is designed for multiple subscriptions.
 
     Roles, not literals: the row schema labels its two sides ``primary`` /
-    ``secondary`` with the actual venue names (:attr:`primary_venue`,
-    :attr:`secondary_venue`), so flipping the switch flips no row's meaning.
+    ``secondary`` with the actual venue names.
     """
 
     def __init__(
         self,
         underlying: str,
         chain_provider: Any,
+        witness_broker: Any,
         *,
-        token_provider: Callable[[], Optional[str]],
-        upstox_chain: Callable[[str], list[Any]],
         interval_s: float = DEFAULT_INTERVAL_S,
-        wrapper_factory: Optional[Callable[[Callable[[], Optional[str]]], Any]] = None,
         primary_venue: str = "",
         secondary_venue: str = "",
     ) -> None:
         self.underlying = str(underlying).upper()
         self._provider = chain_provider
-        #: The two sides' actual venue names (B4): rows label themselves with
-        #: these, never with the literals ``mstock``/``upstox``.
+        self._witness = witness_broker
         self.primary_venue = _venue(primary_venue) or _venue_of(chain_provider)
-        self.secondary_venue = _venue(secondary_venue) or MIRROR_VENUE
-        self._token_provider = token_provider
-        self._upstox_chain = upstox_chain
+        self.secondary_venue = _venue(secondary_venue) or _venue(
+            getattr(witness_broker, "broker_name", "")
+        )
         self._interval_s = float(interval_s)
-        self._wrapper_factory = wrapper_factory or self._default_wrapper
-        self._wrapper: Any = None
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
-        #: mStock token → Upstox instrument key, for the contracts mapped so far.
+        #: primary token → witness instrument key, for the contracts mapped so far.
         self._pairs: dict[str, str] = {}
         self._unmapped: set[str] = set()
         self._terms: dict[tuple[date, int, str], str] = {}
         self._terms_next_try_mono = 0.0
         self.switches = 0
         self.last_error: Optional[str] = None
-        #: One witness-loss line per episode (Phase 3 item 3): the first failed
-        #: pass reports, later failures stay quiet, a good pass re-arms.
         self._witness_loss_reported = False
 
     # -- lifecycle -----------------------------------------------------------
-
-    @staticmethod
-    def _default_wrapper(token_provider: Callable[[], Optional[str]]) -> Any:
-        from backtest.data.upstox_ws_wrapper import MODE_FULL, UpstoxWebSocketWrapper
-
-        # A provider, not a snapshot: the socket re-authorizes on reconnect and a
-        # mid-session Upstox re-login must not strand it on a dead token.
-        return UpstoxWebSocketWrapper(token_provider=token_provider, mode=MODE_FULL)
 
     def start(self) -> None:
         if self._thread is not None:
             return
         self._thread = threading.Thread(
-            target=self._run, name=f"shadow-upstox-{self.underlying}", daemon=True
+            target=self._run,
+            name=f"shadow-{self.secondary_venue}-{self.underlying}",
+            daemon=True,
         )
         self._thread.start()
 
     def close(self) -> None:
         self._stop.set()
-        wrapper = self._wrapper
-        if wrapper is not None:
-            try:
-                wrapper.close()
-            except Exception:  # noqa: BLE001 — shutdown best effort
-                logger.debug("shadow upstox close() raised", exc_info=True)
-        self._wrapper = None
+        self._thread = None
 
     def _run(self) -> None:
         time.sleep(_FIRST_SWEEP_DELAY_S)
@@ -229,18 +211,17 @@ class CrossBrokerShadow:
                 self.reconcile()
                 self.sweep()
                 self._witness_loss_reported = False
-            except Exception as exc:  # noqa: BLE001 — a witness never outlives itself
+            except Exception as exc:  # noqa: BLE001
                 self.last_error = f"{type(exc).__name__}: {exc}"
-                logger.debug("shadow upstox pass failed", exc_info=True)
+                logger.debug(
+                    "shadow %s pass failed for %s", self.secondary_venue, self.underlying,
+                    exc_info=True,
+                )
                 self._report_witness_loss(exc)
             self._stop.wait(self._interval_s)
 
     def _report_witness_loss(self, exc: BaseException) -> None:
-        """Witness loss costs one log line and never a halt (item-F rule).
-
-        Episode-shaped: the first failed pass reports, later failures stay
-        quiet, and a good pass re-arms the reporter.
-        """
+        """Witness loss costs one log line and never a halt."""
         if self._witness_loss_reported:
             return
         self._witness_loss_reported = True
@@ -253,33 +234,87 @@ class CrossBrokerShadow:
                 self.underlying,
                 f"{type(exc).__name__}: {exc}",
             )
-        except Exception:  # noqa: BLE001 — reporting must not break the loop
+        except Exception:  # noqa: BLE001
             logger.debug("witness loss report failed", exc_info=True)
+
+    # -- witness broker accessors ---------------------------------------------
+
+    def _witness_token(self) -> Optional[str]:
+        """The witness broker's session token, or None when logged out."""
+        getter = getattr(self._witness, "get_session_token", None)
+        if not callable(getter):
+            return None
+        token = getter()
+        return str(token) if token else None
+
+    def _witness_chain(self, underlying: str) -> list[Any]:
+        """The witness broker's option contracts for ``underlying``.
+
+        Tries ``get_option_chain(underlying)`` — the mStock/Upstox signature.
+        Brokers with a different signature (Dhan) return an empty list and
+        the shadow stays inert until a compatible method is added.
+        """
+        getter = getattr(self._witness, "get_option_chain", None)
+        if not callable(getter):
+            return []
+        try:
+            return list(getter(underlying))
+        except TypeError:
+            return []
+
+    def _witness_subscribe(self, keys: list[str]) -> bool:
+        """Subscribe ``keys`` on the witness broker's WS feed.  Returns True on success."""
+        subscribe_fn = getattr(self._witness, "subscribe_tokens_ws", None)
+        if not callable(subscribe_fn) or not keys:
+            return False
+        try:
+            subscribe_fn(keys, mode="full", wait_timeout=0.0)
+            return True
+        except Exception:  # noqa: BLE001
+            logger.debug(
+                "shadow %s subscribe failed for %d keys",
+                self.secondary_venue, len(keys), exc_info=True,
+            )
+            return False
+
+    def _witness_quote(self, instrument_key: str) -> Optional[dict[str, Any]]:
+        """Read one quote from the witness broker's WS cache."""
+        get_quote_fn = getattr(self._witness, "get_ws_quote", None)
+        if not callable(get_quote_fn):
+            return None
+        try:
+            return get_quote_fn(instrument_key, max_age_seconds=10.0)
+        except Exception:  # noqa: BLE001
+            logger.debug(
+                "shadow %s quote read failed for key=%s",
+                self.secondary_venue, instrument_key, exc_info=True,
+            )
+            return None
 
     # -- subscription set ----------------------------------------------------
 
-    def _index_upstox_terms(self) -> None:
-        """(expiry, strike, type) → Upstox instrument key, at most once per ``_TERMS_RETRY_S``."""
+    def _index_witness_terms(self) -> None:
+        """(expiry, strike, type) → witness instrument key, rate-limited."""
         now = time.monotonic()
         if self._terms or now < self._terms_next_try_mono:
             return
-        # Rate-limited rather than once-ever: before the Upstox broker is wired the
-        # chain answers empty, and a witness that decided "single-broker forever" on
-        # its first pass would never notice the login the operator does later.
         self._terms_next_try_mono = now + _TERMS_RETRY_S
-        for contract in self._upstox_chain(self.underlying) or []:
+        for contract in self._witness_chain(self.underlying) or []:
             key = _terms_key(contract)
             instrument_key = str(getattr(contract, "instrument_token", "") or "")
             if key is not None and instrument_key:
                 self._terms.setdefault(key, instrument_key)
         if not self._terms:
-            self.last_error = "upstox master offered no contracts for this underlying"
+            self.last_error = (
+                f"{self.secondary_venue} master offered no contracts for this underlying"
+            )
             logger.warning(
-                "SHADOW_UPSTOX_INERT underlying=%s — %s", self.underlying, self.last_error
+                "SHADOW_%s_INERT underlying=%s — %s",
+                self.secondary_venue.upper(), self.underlying, self.last_error,
             )
 
     def live_tokens(self) -> list[str]:
-        """The option tokens mStock currently holds a ladder for."""
+        """The option tokens the primary currently holds a ladder for."""
         ring = getattr(self._provider, "hot_ring", None)
         getter = getattr(ring, "subscribed_tokens", None)
         if not callable(getter):
@@ -287,13 +322,10 @@ class CrossBrokerShadow:
         return [str(token) for token in getter(self.underlying)]
 
     def reconcile(self) -> list[str]:
-        """Map the live mStock set onto Upstox keys and subscribe the new ones."""
-        if self._token_provider() is None:
-            # No Upstox session: return before indexing, because the chain comes
-            # from Upstox's instrument master and downloading a few MB for a
-            # witness nobody logged into is not "observe only".
+        """Map the live primary set onto witness keys and subscribe the new ones."""
+        if self._witness_token() is None:
             return []
-        self._index_upstox_terms()
+        self._index_witness_terms()
         wanted: dict[str, str] = {}
         for token in self.live_tokens()[:MAX_MIRRORED_KEYS]:
             contract = self._provider.contract_for(token)
@@ -303,11 +335,9 @@ class CrossBrokerShadow:
                 if token not in self._unmapped:
                     self._unmapped.add(token)
                     logger.info(
-                        "SHADOW_UNMAPPED underlying=%s token=%s terms=%s — the two "
-                        "brokers share no such contract, so it stays single-broker",
-                        self.underlying,
-                        token,
-                        "unknown" if key is None else f"{key[0]} {key[1]} {key[2]}",
+                        "SHADOW_UNMAPPED underlying=%s witness=%s token=%s — "
+                        "the two brokers share no such contract",
+                        self.underlying, self.secondary_venue, token,
                     )
                 continue
             wanted[token] = instrument_key
@@ -315,70 +345,45 @@ class CrossBrokerShadow:
         keys = sorted(set(wanted.values()))
         if not keys:
             return []
-        if self._wrapper is None:
-            self._wrapper = self._wrapper_factory(self._token_provider)
-            self._wrapper.start(keys)
+        # Subscribe new keys on the witness broker's WS feed.  The broker's
+        # subscribe_tokens_ws is idempotent — it only sends keys not already
+        # held — so re-sending the full set each pass is safe.
+        if self._witness_subscribe(keys):
             self.switches += 1
             logger.info(
-                "SHADOW_UPSTOX_ON underlying=%s keys=%d — mirroring mStock's ring on "
-                "Upstox V3 full depth, observe only",
-                self.underlying,
-                len(keys),
+                "SHADOW_%s_ON underlying=%s keys=%d — mirroring primary's ring, "
+                "observe only",
+                self.secondary_venue.upper(), self.underlying, len(keys),
             )
-            return keys
-        held = set(self._wrapper.subscribed_keys())
-        if keys != sorted(held):
-            added = [k for k in keys if k not in held]
-            dropped = [k for k in held if k not in set(keys)]
-            if added:
-                self._wrapper.subscribe(added)
-            if dropped:
-                self._wrapper.unsubscribe(dropped)
-            if added or dropped:
-                self.switches += 1
         return keys
 
     # -- the witness ---------------------------------------------------------
 
     def l1_for(self, token: str) -> Optional[dict[str, Any]]:
-        """The second broker's L1 for one mStock ring token, or None.
-
-        This is the same read :meth:`sweep` writes to the tape, exposed for the
-        fill seam (:meth:`BidAskQuoteProvider._corroboration_problem`) instead of
-        the recorder: a witness that is only consulted once per 10 s cannot answer
-        a question asked at fill time. Returns ``None`` — abstention, never an
-        opinion — when there is no socket yet, the token was never mapped onto
-        Upstox terms, or the row is unreadable. It writes nothing and cannot make
-        a price; the caller has to decide what a disagreement means.
-        """
-        wrapper = self._wrapper
+        """The witness broker's L1 for one primary ring token, or None."""
         instrument_key = self._pairs.get(str(token))
-        if wrapper is None or instrument_key is None:
+        if instrument_key is None:
             return None
-        try:
-            row = wrapper.get_quote(instrument_key)
-        except Exception:  # noqa: BLE001 — a missing witness must not reach the trade
-            logger.debug("shadow peer read failed for token=%s", token, exc_info=True)
+        row = self._witness_quote(instrument_key)
+        if row is None:
             return None
         out = _l1(row)
         if not out:
             return None
-        # The peer's actual venue, whichever side the corroboration accuses.
         out["broker"] = self.secondary_venue
         return out
 
     def sweep(self) -> int:
         """Write one ``shadow_diff`` row per mirrored contract. Returns rows written."""
-        wrapper = self._wrapper
-        if wrapper is None or not self._pairs:
+        if not self._pairs:
             return 0
         written = 0
         for token, instrument_key in list(self._pairs.items()):
             try:
                 contract = self._provider.contract_for(token)
                 primary = _l1(self._provider.get_quote(token))
-                secondary = _l1(wrapper.get_quote(instrument_key))
-            except Exception as exc:  # noqa: BLE001 — one dead contract must not end the sweep
+                secondary = _l1(self._witness_quote(instrument_key))
+            except Exception as exc:  # noqa: BLE001
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 continue
             if not primary and not secondary:
@@ -396,21 +401,21 @@ class CrossBrokerShadow:
                         or getattr(contract, "option_type", "")
                         or ""
                     ),
-                    # Roles + actual venue names (B5): flipping the switch must
-                    # not flip a row's meaning, so no mstock/upstox literals.
                     "primary_venue": self.primary_venue,
                     "secondary_venue": self.secondary_venue,
                     "primary": primary,
                     "secondary": secondary,
                     "delta": _delta(primary, secondary),
-                    "secondary_connected": bool(wrapper.is_connected()),
+                    "secondary_connected": self._witness_token() is not None,
                 }
             )
             written += 1
         return written
 
 
-# -- module facade ---------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Module facade
+# ---------------------------------------------------------------------------
 
 
 def shadow_enabled(env: Optional[dict[str, str]] = None) -> bool:
@@ -425,100 +430,96 @@ def shadow_enabled(env: Optional[dict[str, str]] = None) -> bool:
 
 def maybe_start(
     chain_provider: Any, underlying: str, *, source: str = ""
-) -> Optional[CrossBrokerShadow]:
-    """Start the mirror for ``underlying`` once; None when capture is off.
+) -> dict[str, CrossBrokerShadow]:
+    """Start shadows for ``underlying`` on every configured witness venue.
 
-    Called from the feed registry when a live option chain provider is built, with
-    the canonical source that provider came from. An Upstox session is *not*
-    required here: the operator logs in whenever the broker session dies, usually
-    after the books have acquired their feed, so the mirror starts as a parked
-    loop and opens its socket on the pass that first finds a token. No token, no
-    socket, no Upstox HTTP.
+    Called from the feed registry when a live option chain provider is built.
+    Returns a dict of ``{witness_venue: CrossBrokerShadow}`` for the venues
+    that were started (or already running).  Empty when capture is off or
+    every configured witness matches the primary (self-mirror).
     """
     key = str(underlying).upper()
     if not shadow_enabled():
-        return None
+        return {}
     primary_venue = _venue(source) or _venue_of(chain_provider)
-    if mirrors_itself(primary_venue, MIRROR_VENUE):
-        # B5, symmetric: a primary never mirrors itself, in either direction. A
-        # witness that compares a venue with itself always reports agreement,
-        # and a witness that always reports zero disagreement is worse than
-        # none — it retires the doubt instead of answering it.
+    venues = _shadow_venues()
+    # B5: skip any witness that matches the primary.
+    witnesses = [v for v in venues if not mirrors_itself(primary_venue, v)]
+    if not witnesses:
         logger.info(
-            "SHADOW_SELF_MIRROR underlying=%s primary=%s witness=%s — the live "
+            "SHADOW_SELF_MIRROR underlying=%s primary=%s venues=%s — the live "
             "feed is already the would-be witness, so there is no second broker "
             "to mirror onto",
-            key,
-            primary_venue,
-            MIRROR_VENUE,
+            key, primary_venue, venues,
         )
-        return None
-    with _ACTIVE_LOCK:
-        if key in _ACTIVE:
-            return _ACTIVE[key]
-    try:
-        from backtest.brokers.session_manager import get_session_manager
+        return {}
 
-        manager = get_session_manager()
-
-        def _upstox() -> Any:
-            try:
-                return manager.get_broker("upstox")
-            except Exception:  # noqa: BLE001 — no Upstox wired is a normal state
-                return None
-
-        def token_provider() -> Optional[str]:
-            broker = _upstox()
-            getter = getattr(broker, "get_session_token", None)
-            if not callable(getter):
-                return None
-            token = getter()
-            return str(token) if token else None
-
-        if token_provider() is None:
-            logger.info(
-                "SHADOW_UPSTOX_WAITING underlying=%s — no Upstox session yet, so the "
-                "second depth view opens itself once one is logged in",
-                key,
-            )
-        shadow = CrossBrokerShadow(
-            key,
-            chain_provider,
-            token_provider=token_provider,
-            upstox_chain=lambda underlying: _chain_of(_upstox(), underlying),
-            primary_venue=primary_venue,
-            secondary_venue=MIRROR_VENUE,
-        )
+    result: dict[str, CrossBrokerShadow] = {}
+    for venue in witnesses:
         with _ACTIVE_LOCK:
-            rival = _ACTIVE.setdefault(key, shadow)
-            if rival is not shadow:
-                return rival
-        shadow.start()
-        return shadow
-    except Exception as exc:  # noqa: BLE001 — a witness must not break the feed
-        logger.warning("shadow Upstox feed could not start for %s: %s", key, exc)
-        return None
+            existing = _ACTIVE.get(key, {}).get(venue)
+            if existing is not None:
+                result[venue] = existing
+                continue
+        try:
+            from backtest.brokers.session_manager import get_session_manager
+
+            manager = get_session_manager()
+            broker = manager.get_broker(venue)
+
+            shadow = CrossBrokerShadow(
+                key,
+                chain_provider,
+                broker,
+                primary_venue=primary_venue,
+                secondary_venue=venue,
+            )
+            with _ACTIVE_LOCK:
+                venue_map = _ACTIVE.setdefault(key, {})
+                rival = venue_map.setdefault(venue, shadow)
+                if rival is not shadow:
+                    result[venue] = rival
+                    continue
+            shadow.start()
+            result[venue] = shadow
+            if shadow._witness_token() is None:
+                logger.info(
+                    "SHADOW_%s_WAITING underlying=%s — no %s session yet, so the "
+                    "shadow opens itself once one is logged in",
+                    venue.upper(), key, venue,
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("shadow %s feed could not start for %s: %s", venue, key, exc)
+    return result
 
 
-def active() -> dict[str, "CrossBrokerShadow"]:
-    """The mirrors running in this process (health/read endpoint)."""
+def active() -> dict[str, dict[str, CrossBrokerShadow]]:
+    """All running shadows: ``{underlying: {venue: shadow}}``."""
     with _ACTIVE_LOCK:
-        return dict(_ACTIVE)
+        return {k: dict(v) for k, v in _ACTIVE.items()}
+
+
+def active_for(underlying: str) -> dict[str, CrossBrokerShadow]:
+    """Shadows running for one underlying: ``{venue: shadow}``."""
+    with _ACTIVE_LOCK:
+        return dict(_ACTIVE.get(str(underlying).upper(), {}))
 
 
 def reset() -> None:
-    """Close and forget every mirror (tests; a flag change needs a restart anyway)."""
+    """Close and forget every shadow."""
     with _ACTIVE_LOCK:
-        shadows = list(_ACTIVE.values())
+        all_shadows = [s for venues in _ACTIVE.values() for s in venues.values()]
         _ACTIVE.clear()
-    for shadow in shadows:
+    for shadow in all_shadows:
         shadow.close()
 
 
 __all__ = [
     "CrossBrokerShadow",
-    "MIRROR_VENUE",
+    "DEFAULT_SHADOW_VENUES",
+    "SHADOW_VENUES_ENV",
     "active",
+    "active_for",
     "maybe_start",
     "mirrors_itself",
     "reset",

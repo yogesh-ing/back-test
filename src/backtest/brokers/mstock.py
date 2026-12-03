@@ -50,13 +50,15 @@ from backtest.brokers.base import (
     BrokerOrder,
     BrokerOrderBase,
     BrokerOrderId,
+    BrokerPosition,
+    BrokerPositionUnavailable,
     MarginInfo,
 )
 from backtest.instruments.option import OptionContract
 from backtest.instruments.base import ExerciseType, SettlementType
 from backtest.data.depth_serve_gate import MSTOCK_SERVE_POLICY, serve_ws_row
 
-__all__ = ["MStockBroker", "MStockOrderError", "OrderOutcomeUnknown"]
+__all__ = ["MStockBroker", "MStockOrderError", "OrderOutcomeUnknown", "_position_from_row"]
 
 logger = logging.getLogger("backtest.brokers.mstock")
 
@@ -70,12 +72,28 @@ _ORDER_PLACEMENT_PATH = "/openapi/typea/orders/regular"
 _ORDER_PATH_TEMPLATE = "/openapi/typea/orders/regular/"
 _ORDER_BOOK_PATH = "/openapi/typea/orders"
 _ORDER_MARGIN_PATH = "/openapi/typea/margins/orders"
+_POSITIONS_PATH = "/openapi/typea/portfolio"
 
 # mStock option chain endpoints (options PRD P1.3/P1.4).
 _OPTION_CHAIN_MASTER_PATH = "/openapi/typea/getoptionchainmaster/{exchange_id}"
 _OPTION_CHAIN_DATA_PATH = "/openapi/typea/GetOptionChain/{exchange_id}/{expiry}/{token}"
 _INSTRUMENT_MASTER_PATH = "/openapi/typea/instruments/scriptmaster"
 _OPTION_QUOTE_PATH = "/openapi/typea/instruments/quote/ltp"
+
+# mStock portfolio / account / market-data endpoints (wire for parity with
+# Dhan broker; route names from the official SDK's __config__.py).
+_FUND_SUMMARY_PATH = "/openapi/typea/user/fundsummary"
+_HOLDINGS_PATH = "/openapi/typea/portfolio/holdings"
+_TRADE_BOOK_PATH = "/openapi/typea/tradebook"
+_TRADE_HISTORY_PATH = "/openapi/typea/trades"
+_CONVERT_POSITION_PATH = "/openapi/typea/portfolio/convertposition"
+_HISTORICAL_CHART_PATH_TEMPLATE = (
+    "/openapi/typea/instruments/historical/{segment}/{security_token}/{interval}"
+)
+_CALCULATE_BASKET_PATH = "/openapi/typea/CalculateBasket"
+_ORDER_DETAILS_PATH = "/openapi/typea/order/details"
+_CANCEL_ALL_PATH = "/openapi/typea/orders/cancelall"
+_MARKET_OHLC_PATH = "/openapi/typea/instruments/quote/ohlc"
 
 # NFO exchange ID for mStock (derivatives segment)
 _NFO_EXCHANGE_ID = "5"
@@ -172,6 +190,39 @@ def _rejection_reason(payload: Any) -> str | None:
     return None
 
 
+def _position_from_row(row: dict[str, Any]) -> BrokerPosition | None:
+    """Lenient row → :class:`BrokerPosition` mapping for the portfolio endpoint.
+
+    Returns ``None`` when the row lacks a tradable symbol or a parseable
+    net quantity — a row that cannot be read is not a position at all.
+    """
+    if not isinstance(row, dict):
+        return None
+    symbol = str(row.get("tradingsymbol") or row.get("symbol") or "").strip()
+    if not symbol:
+        return None
+    qty_raw = row.get("netqty")
+    if qty_raw is None:
+        qty_raw = row.get("net_quantity")
+    if qty_raw is None:
+        return None
+    try:
+        net_qty = int(qty_raw)
+    except (TypeError, ValueError):
+        return None
+    avg_price = row.get("average_price")
+    try:
+        avg = float(avg_price) if avg_price is not None else None
+    except (TypeError, ValueError):
+        avg = None
+    return BrokerPosition(
+        symbol=symbol,
+        net_quantity=net_qty,
+        average_price=avg,
+        exchange=str(row.get("exchange") or "NSE"),
+    )
+
+
 class MStockBroker(BrokerAuthBase, BrokerOrderBase):
     """mStock implementation of the auth + order contracts.
 
@@ -187,6 +238,8 @@ class MStockBroker(BrokerAuthBase, BrokerOrderBase):
 
     broker_name = "mstock"
     broker_display_name = "mStock"
+
+    positions_path = _POSITIONS_PATH
 
     #: How long a price ladder may be served as *depth* after it last printed.
     #: Deliberately much longer than the LTP age window: a deep-OTM strike can
@@ -1318,6 +1371,69 @@ class MStockBroker(BrokerAuthBase, BrokerOrderBase):
             is_funded=(available is None) or (available >= initial),
         )
 
+    def get_positions(self) -> list[BrokerPosition]:
+        """Every position mStock currently holds — ``GET /openapi/typea/portfolio``.
+
+        Signed net quantity per contract. mStock TypeA exposes positions via
+        the portfolio endpoint; rows are read best-effort with lenient key
+        access so a schema drift on one field never poisons the whole book.
+
+        A venue that cannot be asked (bad payload, network error) reports
+        :class:`BrokerPositionUnavailable` — never an empty list that would
+        reconcile a real position away.
+        """
+        try:
+            token = self._require_session()
+            payload = self._request("GET", _POSITIONS_PATH, token)
+        except BrokerPositionUnavailable:
+            raise
+        except Exception as exc:  # noqa: BLE001 — never half-report positions
+            raise BrokerPositionUnavailable(
+                f"mStock positions call failed: {exc}"
+            ) from exc
+        if not isinstance(payload, (dict, list)):
+            raise BrokerPositionUnavailable(
+                f"mStock positions payload was not an object or list: {type(payload).__name__}"
+            )
+        if isinstance(payload, list):
+            rows = [r for r in payload if isinstance(r, dict)]
+        else:
+            rows = payload.get("data") if isinstance(payload.get("data"), list) else []
+        positions: list[BrokerPosition] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            symbol = (
+                str(row.get("tradingsymbol") or row.get("trading_symbol") or row.get("symbol") or "").strip()
+            )
+            if not symbol:
+                continue
+            qty = row.get("netqty")
+            if qty is None:
+                qty = row.get("net_quantity")
+            try:
+                net_qty = int(qty) if qty is not None else 0
+            except (TypeError, ValueError):
+                net_qty = 0
+            avg_price = row.get("avgnetprice")
+            if avg_price is None:
+                avg_price = row.get("average_price")
+            try:
+                avg = float(avg_price) if avg_price is not None else None
+            except (TypeError, ValueError):
+                avg = None
+            positions.append(
+                BrokerPosition(
+                    symbol=symbol,
+                    net_quantity=net_qty,
+                    average_price=avg,
+                    exchange=str(row.get("product") or "NSE"),
+                    product=str(row.get("exchange") or "PAPER"),
+                    segment=str(row.get("segment") or ""),
+                )
+            )
+        return positions
+
     # ------------------------------------------------------------------
     # Internals
     # ------------------------------------------------------------------
@@ -1417,6 +1533,7 @@ class MStockBroker(BrokerAuthBase, BrokerOrderBase):
         token: str,
         form: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        params: dict[str, Any] | list[tuple[str, str]] | None = None,
     ) -> Any:
         """One authenticated TypeA order call; return the parsed payload.
 
@@ -1426,7 +1543,7 @@ class MStockBroker(BrokerAuthBase, BrokerOrderBase):
         kwargs: dict[str, Any] = {"headers": headers, "timeout": self._http_timeout}
         url = f"{self._base_url()}{path}"
         if method == "GET":
-            resp = requests.get(url, **kwargs)
+            resp = requests.get(url, params=params, **kwargs)
         elif method == "PUT":
             resp = requests.put(url, data=form, **kwargs)
         elif method == "DELETE":
@@ -1806,6 +1923,173 @@ class MStockBroker(BrokerAuthBase, BrokerOrderBase):
         )
         return {}
 
+    # ------------------------------------------------------------------
+    # Portfolio / account / market-data (wire for parity with Dhan broker)
+    # ------------------------------------------------------------------
+
+    def get_fund_limits(self) -> dict[str, Any]:
+        """Account fund summary — ``GET /openapi/typea/user/fundsummary``.
+
+        Returns the raw dict from mStock's response (balance, margin
+        utilised, collateral, etc.).
+        """
+        token = self._require_session()
+        return self._request("GET", _FUND_SUMMARY_PATH, token)
+
+    def get_holdings(self) -> list[dict[str, Any]]:
+        """Every holding in the demat account — ``GET /openapi/typea/portfolio/holdings``.
+
+        Returns the raw list of holding dicts from mStock's response.
+        """
+        token = self._require_session()
+        payload = self._request("GET", _HOLDINGS_PATH, token)
+        return self._extract_data_rows(payload)
+
+    def get_trade_book(self, order_id: str | None = None) -> list[dict[str, Any]]:
+        """Trade book entries — ``GET /openapi/typea/tradebook``.
+
+        mStock's trade-book endpoint returns all trades; ``order_id`` is
+        accepted for signature parity with Dhan but is not used (mStock
+        has no per-order filter on this route).
+        """
+        token = self._require_session()
+        payload = self._request("GET", _TRADE_BOOK_PATH, token)
+        return self._extract_data_rows(payload)
+
+    def get_historical_daily_data(
+        self,
+        segment: str,
+        security_token: str,
+        interval: str,
+        from_date: str,
+        to_date: str,
+    ) -> dict[str, Any]:
+        """Historical candles — ``GET`` ``/openapi/typea/instruments/historical``.
+
+        Parameters
+        ----------
+        segment:
+            Exchange segment (e.g. ``nse_cm``).
+        security_token:
+            mStock security token of the instrument.
+        interval:
+            Candle interval (e.g. ``1d``, ``1m``, ``5m``).
+        from_date / to_date:
+            Date range in ``YYYY-MM-DD`` format.
+        """
+        token = self._require_session()
+        path = _HISTORICAL_CHART_PATH_TEMPLATE.format(
+            segment=segment,
+            security_token=security_token,
+            interval=interval,
+        )
+        params = {"from": from_date, "to": to_date}
+        return self._request("GET", path, token, params=params)
+
+    def convert_position(
+        self,
+        tradingsymbol: str,
+        exchange: str,
+        transaction_type: str,
+        position_type: str,
+        quantity: int,
+        old_product: str,
+        new_product: str,
+    ) -> dict[str, Any]:
+        """Convert an open position's product — ``POST`` ``convertposition``.
+
+        Moves a position from ``old_product`` to ``new_product``
+        (e.g. INTRADAY → CNC) without closing it.
+        """
+        token = self._require_session()
+        form = {
+            "tradingsymbol": tradingsymbol.strip().upper(),
+            "exchange": exchange.strip().upper(),
+            "transaction_type": transaction_type.strip().upper(),
+            "position_type": position_type.strip().upper(),
+            "quantity": int(quantity),
+            "old_product": old_product.strip().upper(),
+            "new_product": new_product.strip().upper(),
+        }
+        return self._request("POST", _CONVERT_POSITION_PATH, token, form=form)
+
+    def get_trade_history(
+        self,
+        from_date: str,
+        to_date: str,
+    ) -> list[dict[str, Any]]:
+        """Trade history for a date range — ``POST /openapi/typea/trades``.
+
+        Parameters
+        ----------
+        from_date / to_date:
+            Date range in ``YYYY-MM-DD`` format.
+        """
+        token = self._require_session()
+        form = {"fromdate": from_date, "todate": to_date}
+        payload = self._request("POST", _TRADE_HISTORY_PATH, token, form=form)
+        return self._extract_data_rows(payload)
+
+    def multi_margin_calculator(
+        self,
+        scrip_list: list[dict[str, Any]],
+        include_position: bool = False,
+    ) -> dict[str, Any]:
+        """Multi-leg margin calculator — ``POST /openapi/typea/CalculateBasket``.
+
+        Computes combined SPAN + Exposure margin for a basket of legs.
+
+        Parameters
+        ----------
+        scrip_list:
+            List of leg dicts.  Each dict is passed through to mStock as
+            the basket payload; the caller is responsible for including
+            all fields mStock expects (scriptcode, exch_id, buy_sell_indi,
+            ord_qty, ord_type, ord_product, etc.).
+        include_position:
+            When True, existing positions are included in the calculation.
+        """
+        token = self._require_session()
+        form: dict[str, Any] = {
+            "include_exist_pos": "true" if include_position else "false",
+        }
+        for i, leg in enumerate(scrip_list):
+            for key, value in leg.items():
+                form[f"{key}[{i}]"] = str(value)
+        return self._request("POST", _CALCULATE_BASKET_PATH, token, form=form)
+
+    def cancel_all_orders(self) -> dict[str, Any]:
+        """Cancel every open order — ``POST /openapi/typea/orders/cancelall``."""
+        token = self._require_session()
+        return self._request("POST", _CANCEL_ALL_PATH, token)
+
+    def get_ohlc(self, symbols: list[str]) -> dict[str, Any]:
+        """Market OHLC for one or more instruments — ``GET /openapi/typea/instruments/quote/ohlc``.
+
+        Parameters
+        ----------
+        symbols:
+            List of ``exchange:trading_symbol`` strings
+            (e.g. ``["NSE:RELIANCE", "NFO:NIFTY26SEP23300CE"]``).
+        """
+        token = self._require_session()
+        params = [("i", symbol) for symbol in symbols]
+        return self._request("GET", _MARKET_OHLC_PATH, token, params=params)
+
+    @staticmethod
+    def _extract_data_rows(payload: Any) -> list[dict[str, Any]]:
+        """Pull the list of row dicts out of an mStock response envelope.
+
+        mStock wraps data in ``{"data": [...]}`` or returns a bare list.
+        """
+        if isinstance(payload, dict):
+            data = payload.get("data")
+            if isinstance(data, list):
+                return [r for r in data if isinstance(r, dict)]
+            return []
+        if isinstance(payload, list):
+            return [r for r in payload if isinstance(r, dict)]
+        return []
 
     @staticmethod
     def _parse_option_contract(row: dict[str, Any]) -> OptionContract | None:

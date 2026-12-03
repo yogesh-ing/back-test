@@ -29,6 +29,7 @@ from enum import Enum
 from typing import Any, Protocol
 
 from backtest.live.market_status import IST
+from backtest.brokers.base import BrokerPosition
 from backtest.timekeeping import (
     SPECIAL_SESSIONS,
     from_market_clock,
@@ -410,6 +411,14 @@ class StructurePosition:
     prior_close_net_pnl: Decimal = ZERO
     #: Entry + exit statutory charges attributed to this structure (Recon F4).
     statutory_fees: Decimal = ZERO
+    #: ADR-01 — declared worst-case loss for the whole structure (whole-structure
+    #: total, already including lots). ``None`` means the strategy declared no
+    #: number; for defined-risk structures the risk budget refuses rather than
+    #: guessing.
+    declared_max_loss_inr: float | None = None
+    #: Whether the loss is capped by construction (bought wings, long premium)
+    #: rather than by a stop. Charged to its own risk pool (ADR-01).
+    is_defined_risk: bool = True
 
     @property
     def is_open(self) -> bool:
@@ -1109,6 +1118,12 @@ class OptionPaperBroker:
             opened_at=ts,
             entry_session_date=_ist_session_date(ts),
             statutory_fees=statutory_fees,
+            declared_max_loss_inr=(
+                float(intent.declared_max_loss_inr)
+                if intent.declared_max_loss_inr is not None
+                else None
+            ),
+            is_defined_risk=intent.is_defined_risk,
         )
         self._structures[structure_id] = structure
 
@@ -1674,6 +1689,51 @@ class OptionPaperBroker:
             if p.structure_id == structure_id
         ]
 
+    def get_positions(self) -> list[BrokerPosition]:
+        """Venue view of our own book, netted by contract symbol.
+
+        Only open legs count. A long leg and a short leg of the same
+        contract net down; a flat net is reported as nothing (the venue
+        holds nothing). ``product`` is ``"PAPER"`` so the reconciler can
+        tell our book from a live venue's.
+        """
+        netted: dict[str, dict[str, Any]] = {}
+        for pos in self._positions.values():
+            if pos.status != PositionStatus.OPEN:
+                continue
+            symbol = pos.trading_symbol or pos.instrument_token
+            if not symbol:
+                continue
+            sign = 1 if pos.side == "BUY" else -1
+            qty = int(pos.quantity) * int(pos.lot_size)
+            entry = slot = netted.setdefault(
+                symbol,
+                {"net": 0, "total_qty": 0, "weighted_price": 0.0},
+            )
+            entry["net"] += sign * qty
+            entry["total_qty"] += qty
+            if entry["total_qty"] > 0:
+                entry["weighted_price"] = (
+                    entry["weighted_price"] * (entry["total_qty"] - qty)
+                    + float(pos.entry_price) * qty
+                ) / entry["total_qty"]
+
+        result: list[BrokerPosition] = []
+        for symbol, slot in netted.items():
+            if slot["net"] == 0:
+                continue
+            result.append(
+                BrokerPosition(
+                    symbol=symbol,
+                    net_quantity=slot["net"],
+                    average_price=round(slot["weighted_price"], 4),
+                    exchange="NSE",
+                    product="PAPER",
+                    segment="",
+                )
+            )
+        return result
+
     def get_open_structures(self) -> list[StructurePosition]:
         """Return all structures that have at least one open leg."""
         return [s for s in self._structures.values() if s.is_open]
@@ -1773,12 +1833,48 @@ class OptionPaperBroker:
 
     @property
     def total_margin_used(self) -> Decimal:
-        """Approximate margin used (sum of sell-side notional values)."""
-        margin = ZERO
-        for pos in self._positions.values():
-            if pos.status == PositionStatus.OPEN and pos.is_short:
-                margin += pos.entry_price * Decimal(str(pos.total_quantity))
-        return margin
+        """Total margin at risk across all open structures.
+
+        Defined-risk structures reserve their declared max loss.
+        Undefined-risk structures fall back to sell-side notional.
+        """
+        breakdown = self.margin_breakdown()
+        return breakdown["total"]
+
+    def margin_breakdown(self) -> dict[str, Decimal]:
+        """Margin split into reserved (defined risk), notional (undefined risk),
+        and unattributed (declared risk with no number)."""
+        reserved = ZERO
+        notional = ZERO
+        unattributed = ZERO
+
+        for structure in self._structures.values():
+            if not structure.is_open:
+                continue
+            if structure.is_defined_risk:
+                if structure.declared_max_loss_inr is not None:
+                    reserved += Decimal(str(structure.declared_max_loss_inr))
+                else:
+                    # Defined risk but no number: count its notional separately
+                    # so the gap stays visible rather than being laundered
+                    # into reserved coverage.
+                    for leg in structure.legs:
+                        if leg.status == PositionStatus.OPEN and leg.is_short:
+                            unattributed += leg.entry_price * Decimal(
+                                str(leg.total_quantity)
+                            )
+            else:
+                for leg in structure.legs:
+                    if leg.status == PositionStatus.OPEN and leg.is_short:
+                        notional += leg.entry_price * Decimal(str(leg.total_quantity))
+
+        total = reserved + notional + unattributed
+        return {
+            "reserved": reserved,
+            "notional": notional,
+            "unattributed": unattributed,
+            "total": total,
+        }
 
     # ------------------------------------------------------------------
     # Validation

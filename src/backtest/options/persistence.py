@@ -133,10 +133,18 @@ class StructurePersistence:
             row.closed_at = None
             row.entry_cost = structure.total_entry_cost
             row.fees_paid = Decimal(str(entry_fees))
-            row.realized_pnl = ZERO
             row.legs = {
                 "items": [_leg_to_dict(leg) for leg in structure.legs],
+                "risk": {
+                    "declared_max_loss_inr": (
+                        float(structure.declared_max_loss_inr)
+                        if structure.declared_max_loss_inr is not None
+                        else None
+                    ),
+                    "is_defined_risk": bool(structure.is_defined_risk),
+                },
             }
+            row.realized_pnl = ZERO
         logger.info(
             "[options-persist] saved open structure %s (%s on %s)",
             structure.structure_id[:8],
@@ -212,6 +220,10 @@ class StructurePersistence:
             expiry=row.expiry,
             opened_at=opened_at or now_utc(),
         )
+        legs_data = row.legs or {}
+        risk = legs_data.get("risk", {}) if isinstance(legs_data, dict) else {}
+        structure.declared_max_loss_inr = risk.get("declared_max_loss_inr")
+        structure.is_defined_risk = bool(risk.get("is_defined_risk", True))
         items = (row.legs or {}).get("items", [])
         structure.legs = [
             _dict_to_leg(

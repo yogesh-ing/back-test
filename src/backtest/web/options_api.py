@@ -37,6 +37,11 @@ from flask import Flask, jsonify, request
 
 from backtest.data.sources_policy import require_synthetic
 from backtest.timekeeping import iso_utc, now_utc
+from backtest.options.account_book import get_account_book
+from backtest.options.execution_gate import (
+    PreTradeRiskGate,
+    StructureNotAllowedError,
+)
 from backtest.options.paper_trading import (
     InsufficientMarginError,
     OptionPaperBroker,
@@ -140,6 +145,12 @@ def get_option_broker() -> OptionPaperBroker:
                 logger.exception("[options] failed to reload open structures from DB")
 
         _broker = broker
+        # Register with the process-wide account book so the dashboard gate's
+        # cumulative budget sees every open structure (ADR-01 step 5).
+        try:
+            get_account_book("paper").register(broker, runner_id="dashboard")
+        except Exception:  # noqa: BLE001 — registration must not break startup
+            logger.exception("[options] failed to register dashboard broker with account book")
     return _broker
 
 
@@ -439,13 +450,36 @@ def _execute_trade(payload: dict[str, Any]) -> dict[str, Any]:
     if payload["quantity"] > 1:
         intent = _scale_intent(intent, payload["quantity"])
 
+    # 3b. Attach the account-wide book so the cumulative budget sees every
+    #     open structure, not just this runner's one (ADR-01 step 5).
+    gate = PreTradeRiskGate(mode="paper")
+    gate.attach_book(get_account_book("paper").get_open_structures)
+
     # 4. Pre-trade risk check (position count + loss cap + notional caps).
-    #    For V1's four debit structures the true max loss is the net premium
-    #    paid, so the loss cap is checked against the premium margin — the
-    #    full short-notional ``net_margin`` is a real-world margin figure,
-    #    not a loss proxy. The broker's own InsufficientMarginError remains
-    #    the hard cash guard at execution.
     premiums = {leg.trading_symbol: _leg_quote_price(quotes, leg) for leg in intent.legs}
+
+    # 3c. Stamp declared max loss on the intent (ADR-01 step 2).
+    from dataclasses import replace
+
+    declared = float(payload["config"].get("declared_max_loss_inr", 0.0) or 0.0) or None
+    # Fallback: BUY-only defined-risk structures — worst case is the premium paid
+    if declared is None and structure.is_defined_risk:
+        gross_buy = sum(
+            float(premiums.get(leg.trading_symbol, 0.0)) * leg.total_quantity
+            for leg in intent.legs
+            if str(leg.side).upper() == "BUY"
+        )
+        if gross_buy > 0:
+            declared = gross_buy
+    declared_decimal = (
+        __import__("decimal").Decimal(str(declared)) if declared is not None else None
+    )
+    defined = bool(payload["config"].get("is_defined_risk", structure.is_defined_risk))
+    intent = replace(
+        intent,
+        declared_max_loss_inr=declared_decimal,
+        is_defined_risk=defined,
+    )
     margin_result = MarginCalculator().calculate_structure_margin(
         intent, premiums, float(spot), lot_size=intent.legs[0].lot_size
     )
@@ -460,6 +494,30 @@ def _execute_trade(payload: dict[str, Any]) -> dict[str, Any]:
     )
     if not risk.allowed:
         return {"rejected": True, "reason": risk.reason}
+
+    # 4b. Cumulative budget check (ADR-01). Shadow mode journals but never
+    #     blocks; enforce mode refuses. The gate raises on enforce breaches.
+    try:
+        gate.check_opening(
+            structure_type=intent.structure_type,
+            quantity=int(payload["quantity"]),
+            worst_case_loss_inr=float(margin_result.premium_margin),
+            order_value_inr=sum(
+                float(premiums.get(leg.trading_symbol, 0.0)) * leg.total_quantity
+                for leg in intent.legs
+            ),
+            declared_max_loss_inr=(
+                float(intent.declared_max_loss_inr)
+                if intent.declared_max_loss_inr is not None
+                else None
+            ),
+            is_defined_risk=intent.is_defined_risk,
+            underlying=underlying,
+            expiry=intent.expiry,
+            fallback_reserve_inr=float(margin_result.premium_margin),
+        )
+    except StructureNotAllowedError as exc:
+        return {"rejected": True, "reason": exc.reason, "detail": exc.detail}
 
     # 5. Execute on the paper book (atomic multi-leg).
     positions = broker.execute_structure(intent, quotes)
@@ -493,6 +551,8 @@ def _scale_intent(intent: Any, quantity: int) -> Any:
         expiry=intent.expiry,
         strategy_name=intent.strategy_name,
         metadata=intent.metadata,
+        declared_max_loss_inr=getattr(intent, "declared_max_loss_inr", None),
+        is_defined_risk=getattr(intent, "is_defined_risk", True),
     )
 
 

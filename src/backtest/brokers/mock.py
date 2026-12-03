@@ -33,6 +33,7 @@ from backtest.brokers.base import (
     BrokerOrder,
     BrokerOrderBase,
     BrokerOrderId,
+    BrokerPosition,
     MarginInfo,
 )
 
@@ -181,6 +182,10 @@ class MockBroker(BrokerAuthBase, BrokerOrderBase):
     def poll_fill(self, broker_order_id: Any) -> dict[str, Any] | None:
         """Dry-run orders never fill — inventing fills would fake execution."""
         return None
+
+    def get_positions(self) -> list[BrokerPosition]:
+        """Mock venue holds nothing — empty list is evidence, not unavailability."""
+        return []
 
 
 def next_monthly_expiry(reference: date | None = None) -> date:

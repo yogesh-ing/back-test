@@ -36,9 +36,10 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Callable, Iterable
 
 import requests
 
@@ -207,6 +208,15 @@ class DhanBroker(BrokerAuthBase, BrokerOrderBase):
         # symbol (upper) → Dhan securityId, resolved lazily (env override
         # first, scrip master download as fallback) and cached per instance.
         self._order_security_ids: dict[str, str] = {}
+        # WebSocket market depth feed (attached on login, socket opened lazily
+        # on the first subscription — same pattern as Upstox/mStock).
+        self._ws_feed: Any = None
+        self._ws_subscribed_tokens: set[str] = set()
+        self._ws_token_modes: dict[str, str] = {}
+        self._ws_reinit_listeners: list[Callable[[], None]] = []
+        self._ws_tick_listeners: list[Callable[[dict[str, dict]], None]] = []
+        self._ws_lock = threading.RLock()
+        self._ws_started: bool = False
 
     # ------------------------------------------------------------------
     # Step 1 — credentials (client-id + PIN; local validation only)
@@ -320,6 +330,7 @@ class DhanBroker(BrokerAuthBase, BrokerOrderBase):
             self._temp_username = None
             self._temp_pin = None
         logger.info("Dhan session established (expires at %s)", expires_at.isoformat())
+        self._init_websocket_feed()
         return {
             "success": True,
             "message": "Dhan session established",
@@ -374,6 +385,7 @@ class DhanBroker(BrokerAuthBase, BrokerOrderBase):
         self._expires_at = expires_at
         self._temp_auth_context = None
         logger.info("Dhan session restored from remembered token (expires %s)", expires_at)
+        self._init_websocket_feed()
 
     def logout(self) -> None:
         """Clear all in-memory session state (token, expiry, temp context)."""
@@ -383,6 +395,7 @@ class DhanBroker(BrokerAuthBase, BrokerOrderBase):
         self._temp_auth_context = None
         self._temp_username = None
         self._temp_pin = None
+        self._teardown_websocket_feed()
         if had_session:
             logger.info("Dhan session cleared (logout)")
 
@@ -1180,3 +1193,227 @@ class DhanBroker(BrokerAuthBase, BrokerOrderBase):
     @staticmethod
     def _now() -> datetime:
         return datetime.now()
+
+    # ------------------------------------------------------------------
+    # WebSocket market depth feed (shadow / corroboration use)
+    # ------------------------------------------------------------------
+
+    def _init_websocket_feed(self) -> None:
+        """Attach the Dhan depth wrapper once a session token exists.
+
+        The socket stays cold until the first ``subscribe_tokens_ws`` — an
+        attached-but-idle feed costs nothing.  Re-login replaces the wrapper:
+        the subscription registry resets with the socket generation, and
+        tick listeners are re-attached.
+        """
+        try:
+            from backtest.data.dhan_ws_wrapper import DhanWebSocketWrapper
+
+            if self._ws_feed is not None:
+                close_old = getattr(self._ws_feed, "close", None)
+                if callable(close_old):
+                    close_old()
+            with self._ws_lock:
+                tick_listeners = list(self._ws_tick_listeners)
+                self._ws_subscribed_tokens = set()
+                self._ws_token_modes = {}
+                self._ws_started = False
+
+            logger.info("Attaching Dhan WebSocket depth feed")
+            self._ws_feed = DhanWebSocketWrapper(
+                token_provider=lambda: self._access_token or "",
+                client_id_provider=lambda: self._client_id or "",
+            )
+            for tick_cb in tick_listeners:
+                try:
+                    self._ws_feed.add_tick_listener(tick_cb)
+                except Exception:  # noqa: BLE001
+                    logger.debug("Could not re-attach WS tick listener", exc_info=True)
+
+            with self._ws_lock:
+                reinit_cbs = list(self._ws_reinit_listeners)
+            for cb in reinit_cbs:
+                try:
+                    cb()
+                except Exception:  # noqa: BLE001
+                    logger.debug("WS reinit listener failed", exc_info=True)
+
+        except Exception as exc:  # noqa: BLE001 — HTTP fallback stays
+            logger.error("Failed to attach Dhan WebSocket feed: %s", exc)
+            self._ws_feed = None
+
+    def _teardown_websocket_feed(self) -> None:
+        """Close and forget the WS feed (logout / session expiry)."""
+        with self._ws_lock:
+            feed = self._ws_feed
+            self._ws_feed = None
+            self._ws_subscribed_tokens = set()
+            self._ws_token_modes = {}
+            self._ws_started = False
+        if feed is not None:
+            close_fn = getattr(feed, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:  # noqa: BLE001
+                    logger.debug("Dhan WS close() raised", exc_info=True)
+
+    def ws_subscribed_tokens(self) -> set[str]:
+        """Snapshot copy of the instrument keys the socket believes it holds."""
+        with self._ws_lock:
+            return set(self._ws_subscribed_tokens)
+
+    def add_ws_reinit_listener(self, callback: Callable[[], None]) -> None:
+        """Register a callback fired whenever re-login creates a new WS feed."""
+        if not callable(callback):
+            raise TypeError("ws reinit listener must be callable")
+        with self._ws_lock:
+            if callback not in self._ws_reinit_listeners:
+                self._ws_reinit_listeners.append(callback)
+
+    def remove_ws_reinit_listener(self, callback: Callable[[], None]) -> None:
+        with self._ws_lock:
+            if callback in self._ws_reinit_listeners:
+                self._ws_reinit_listeners.remove(callback)
+
+    def add_tick_listener(self, callback: Callable[[dict[str, dict]], None]) -> None:
+        """Register a coalesced WS tick listener preserved across re-login."""
+        if not callable(callback):
+            raise TypeError("tick listener must be callable")
+        with self._ws_lock:
+            if callback not in self._ws_tick_listeners:
+                self._ws_tick_listeners.append(callback)
+            feed = self._ws_feed
+        if feed is not None:
+            add_fn = getattr(feed, "add_tick_listener", None)
+            if callable(add_fn):
+                add_fn(callback)
+
+    def remove_tick_listener(self, callback: Callable[[dict[str, dict]], None]) -> None:
+        with self._ws_lock:
+            if callback in self._ws_tick_listeners:
+                self._ws_tick_listeners.remove(callback)
+            feed = self._ws_feed
+        if feed is not None:
+            remove_fn = getattr(feed, "remove_tick_listener", None)
+            if callable(remove_fn):
+                remove_fn(callback)
+
+    def subscribe_tokens_ws(
+        self,
+        instrument_keys: Iterable[Any],
+        mode: str = "full",
+        *,
+        wait_timeout: float = 0.0,
+    ) -> list[str]:
+        """Batch-subscribe instrument keys on the Dhan depth feed.
+
+        Keys are ``"segment:securityId"`` strings (e.g.
+        ``"NSE_EQ:12345"``).  Non-blocking by default.  The first call
+        opens the socket (``start``); later calls send ``sub`` frames.
+        """
+        parsed: list[str] = []
+        seen: set[str] = set()
+        for raw_key in instrument_keys:
+            key = str(raw_key).strip()
+            if key and key not in seen:
+                seen.add(key)
+                parsed.append(key)
+        if not parsed:
+            return []
+
+        with self._ws_lock:
+            for key in parsed:
+                self._ws_token_modes[key] = mode
+            feed = self._ws_feed
+            if feed is None:
+                return []
+            to_send = [k for k in parsed if k not in self._ws_subscribed_tokens]
+            started = self._ws_started
+
+        if not to_send and started:
+            return []
+
+        if not started:
+            start_fn = getattr(feed, "start", None)
+            if callable(start_fn):
+                try:
+                    start_fn(to_send or parsed, mode)
+                except Exception as exc:  # noqa: BLE001
+                    logger.error("Dhan WS start failed for %s: %s", parsed[:10], exc)
+                    return []
+                with self._ws_lock:
+                    self._ws_started = True
+                    for key in (to_send or parsed):
+                        self._ws_subscribed_tokens.add(key)
+                logger.info(
+                    "Dhan WS socket starting with %d key(s) (mode=%s): %s",
+                    len(to_send or parsed), mode, (to_send or parsed)[:10],
+                )
+                return to_send or parsed
+
+        if to_send:
+            sub_fn = getattr(feed, "subscribe", None)
+            if callable(sub_fn):
+                try:
+                    sub_fn(to_send, mode)
+                except Exception as exc:  # noqa: BLE001
+                    logger.error("Dhan WS subscribe failed for %s: %s", to_send[:10], exc)
+                    return []
+                with self._ws_lock:
+                    for key in to_send:
+                        self._ws_subscribed_tokens.add(key)
+                logger.info("Dhan WS subscribed %d new key(s): %s", len(to_send), to_send[:10])
+        return to_send
+
+    def unsubscribe_tokens_ws(self, instrument_keys: Iterable[Any]) -> list[str]:
+        """Batch-unsubscribe instrument keys from the Dhan depth feed."""
+        parsed = [str(k).strip() for k in instrument_keys if str(k).strip()]
+        if not parsed:
+            return []
+        with self._ws_lock:
+            feed = self._ws_feed
+            if feed is None:
+                return []
+        unsub_fn = getattr(feed, "unsubscribe", None)
+        if callable(unsub_fn):
+            try:
+                unsub_fn(parsed)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("Dhan WS unsubscribe failed for %s: %s", parsed[:10], exc)
+                return []
+        with self._ws_lock:
+            for key in parsed:
+                self._ws_subscribed_tokens.discard(key)
+                self._ws_token_modes.pop(key, None)
+        return parsed
+
+    def get_ws_quote(
+        self, instrument_key: str, max_age_seconds: float = 10.0
+    ) -> dict[str, Any]:
+        """Latest cached L1/depth row for ``instrument_key`` from the WS feed.
+
+        Returns an empty dict when there is no feed, the key is not
+        subscribed, or the cached row is older than ``max_age_seconds``.
+        """
+        if not self._ws_feed:
+            return {}
+        key = str(instrument_key)
+        with self._ws_lock:
+            if key not in self._ws_subscribed_tokens:
+                return {}
+        getter = getattr(self._ws_feed, "get_quote", None)
+        if not callable(getter):
+            return {}
+        try:
+            row = getter(key)
+        except Exception:  # noqa: BLE001
+            logger.debug("Dhan WS quote read failed for %s", key, exc_info=True)
+            return {}
+        if not isinstance(row, dict):
+            return {}
+        mono = row.get("recv_mono")
+        if isinstance(mono, (int, float)):
+            if time.monotonic() - float(mono) > max_age_seconds:
+                return {}
+        return row

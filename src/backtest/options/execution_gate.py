@@ -21,7 +21,14 @@ so a payload labelled ``long_call`` with a put inside it is rejected too.
 
 from __future__ import annotations
 
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
+
+from backtest.options.risk_budget import (
+    REASON_POOL_EXHAUSTED,
+    REASON_EXPIRY_CONCENTRATION,
+    Reservation,
+    RiskBudget,
+)
 
 #: What V1 may open: a long call or a long put, nothing else.
 V1_ALLOWED_STRUCTURES: frozenset[str] = frozenset({"long_call", "long_put"})
@@ -73,6 +80,10 @@ REASON_NO_CONTRACT = "NO_CHAIN_CONTRACT"
 REASON_NO_STRIKE = "NO_STRIKE_IN_TOLERANCE"
 REASON_NO_LOT_SIZE = "NO_CHAIN_LOT_SIZE"
 REASON_NO_FRESH_QUOTE = "NO_FRESH_QUOTE"
+#: ADR-01 cumulative budget refusals — stable identifiers.
+REASON_RISK_POOL_EXHAUSTED = "RISK_POOL_EXHAUSTED"
+REASON_RISK_EXPIRY_CONCENTRATION = "RISK_EXPIRY_CONCENTRATION"
+REASON_RISK_UNATTRIBUTED = "RISK_UNATTRIBUTED"
 
 
 class StructureNotAllowedError(ValueError):
@@ -192,7 +203,13 @@ class PreTradeRiskGate:
     broker-boundary leg checks and are unchanged.
     """
 
-    def __init__(self, limits: Any = None, *, mode: str = "paper") -> None:
+    def __init__(
+        self,
+        limits: Any = None,
+        *,
+        mode: str = "paper",
+        budget: RiskBudget | None = None,
+    ) -> None:
         if limits is None:
             from backtest.risk_limits import load_risk_limits
 
@@ -202,6 +219,32 @@ class PreTradeRiskGate:
         self.kill_switch_engaged = bool(
             getattr(limits, "kill_switch_engaged_on_boot", False)
         )
+        self._book: Callable[[], Iterable[Any]] | None = None
+        self._open_structures: Callable[[], Iterable[Any]] | None = None
+        self._budget: RiskBudget | None = budget
+        self.last_reservation: Reservation | None = None
+
+    def attach_book(self, book: Callable[[], Iterable[Any]]) -> None:
+        """Attach the account-wide book so the cumulative budget can see it.
+
+        The gate reads the book on every check — it never snapshots — so a
+        restarted runner's open positions still count. Accepts either a
+        callable that yields open structures, or an object exposing
+        ``get_open_structures()``.
+        """
+        getter = getattr(book, "get_open_structures", None)
+        if callable(getter):
+            self._book = getter
+            self._open_structures = getter
+        elif callable(book):
+            self._book = book
+            self._open_structures = book
+        else:
+            raise TypeError(
+                "attached book must be callable or expose get_open_structures(), "
+                f"got {type(book).__name__}"
+            )
+        self._budget = RiskBudget(self.limits, book=self._book)
 
     def permitted_structures(self) -> frozenset[str]:
         """Structures this mode may trade at all (entitlement, §7 layer 2)."""
@@ -214,13 +257,26 @@ class PreTradeRiskGate:
         quantity: int = 1,
         worst_case_loss_inr: float | None = None,
         order_value_inr: float | None = None,
-    ) -> None:
+        declared_max_loss_inr: float | None = None,
+        is_defined_risk: bool = True,
+        underlying: str = "",
+        expiry: object = None,
+        fallback_reserve_inr: float | None = None,
+    ) -> Reservation | None:
         """Raise :class:`StructureNotAllowedError` unless this opening is permitted.
 
-        ``worst_case_loss_inr``/``order_value_inr`` are checked when the
-        caller can state them (an intent that can state neither is refused
+        Returns the budget :class:`Reservation` when a book is attached, else
+        ``None``. ``worst_case_loss_inr``/``order_value_inr`` are checked when
+        the caller can state them (an intent that can state neither is refused
         by contract validation upstream, plan §4.3 — the gate never has to
         guess a number here).
+
+        The cumulative budget (ADR-01) is checked when a book is attached.
+        A budget refusal in ``enforce`` mode raises; in ``shadow`` mode it
+        is journalled in the ``notes`` of the returned ``Reservation`` — but
+        this method's signature stays ``-> None`` for backward compat, so a
+        shadow refusal does not block. Callers that need the verdict should
+        use :meth:`check_opening_reserve` instead.
         """
         if self.kill_switch_engaged:
             raise StructureNotAllowedError(
@@ -245,8 +301,8 @@ class PreTradeRiskGate:
         ):
             raise StructureNotAllowedError(
                 REASON_MAX_LOSS_EXCEEDED,
-                f"worst-case loss ₹{float(worst_case_loss_inr):,.0f} exceeds the "
-                f"per-trade ceiling ₹{float(self.limits.per_trade_max_loss_inr):,.0f}",
+                f"worst-case loss Rs {float(worst_case_loss_inr):,.0f} exceeds the "
+                f"per-trade ceiling Rs {float(self.limits.per_trade_max_loss_inr):,.0f}",
             )
         if (
             order_value_inr is not None
@@ -254,6 +310,124 @@ class PreTradeRiskGate:
         ):
             raise StructureNotAllowedError(
                 REASON_ORDER_VALUE_EXCEEDED,
-                f"order value ₹{float(order_value_inr):,.0f} exceeds the per-runner "
-                f"ceiling ₹{float(self.limits.per_runner_max_order_value_inr):,.0f}",
+                f"order value Rs {float(order_value_inr):,.0f} exceeds the per-runner "
+                f"ceiling Rs {float(self.limits.per_runner_max_order_value_inr):,.0f}",
             )
+        # ADR-01 cumulative budget check — only when a book is attached.
+        if self._budget is not None:
+            reservation = self._budget.check_opening(
+                structure_type=structure_type,
+                underlying=str(underlying or ""),
+                expiry=expiry,
+                declared_max_loss_inr=declared_max_loss_inr,
+                is_defined_risk=is_defined_risk,
+                fallback_reserve_inr=fallback_reserve_inr,
+                quantity=int(quantity),
+            )
+            self.last_reservation = reservation
+            if reservation.blocked:
+                if reservation.reasons:
+                    reason = reservation.reasons[0]
+                else:
+                    reason = REASON_POOL_EXHAUSTED
+                if reservation.notes:
+                    detail = "; ".join(reservation.notes)
+                else:
+                    detail = "budget breach"
+                raise StructureNotAllowedError(reason, detail)
+            return reservation
+        return None
+
+    def check_opening_reserve(
+        self,
+        structure_type: str,
+        *,
+        quantity: int = 1,
+        worst_case_loss_inr: float | None = None,
+        order_value_inr: float | None = None,
+        declared_max_loss_inr: float | None = None,
+        is_defined_risk: bool = True,
+        underlying: str = "",
+        expiry: object = None,
+        fallback_reserve_inr: float | None = None,
+    ):
+        """Like :meth:`check_opening` but returns the full :class:`Reservation`.
+
+        Use this when the caller needs to know *why* an opening was refused
+        (e.g. to journal the reason or surface it in the UI). In shadow mode
+        the reservation carries ``allowed=True`` with ``refused=True`` and
+        the refusal reasons in ``notes``.
+        """
+        # Run all the hard refusals first (they raise).
+        self.check_opening(
+            structure_type=structure_type,
+            quantity=quantity,
+            worst_case_loss_inr=worst_case_loss_inr,
+            order_value_inr=order_value_inr,
+            declared_max_loss_inr=declared_max_loss_inr,
+            is_defined_risk=is_defined_risk,
+            underlying=underlying,
+            expiry=expiry,
+            fallback_reserve_inr=fallback_reserve_inr,
+        )
+        # Then the budget verdict (never raises here — check_opening already
+        # raised for enforce-mode breaches, so this returns shadow/off).
+        if self._budget is not None:
+            reservation = self._budget.check_opening(
+                structure_type=structure_type,
+                underlying=str(underlying or ""),
+                expiry=expiry,
+                declared_max_loss_inr=declared_max_loss_inr,
+                is_defined_risk=is_defined_risk,
+                fallback_reserve_inr=fallback_reserve_inr,
+                quantity=int(quantity),
+            )
+            self.last_reservation = reservation
+            return reservation
+        from backtest.options.risk_budget import Reservation
+
+        return Reservation(
+            allowed=True,
+            mode="off",
+            pool="defined" if is_defined_risk else "undefined",
+            notes=("no budget attached",),
+            observed={},
+        )
+
+    def budget_summary(self) -> dict[str, Any] | None:
+        """Pools, remaining room and concentration — for the UI and the API.
+
+        Returns ``None`` when no book is attached (the gate then skips the
+        aggregate entirely).
+        """
+        if self._budget is None:
+            return None
+        return self._budget.summarise()
+
+    def check_intent(self, intent: Any) -> Reservation:
+        """One verdict for an intent, engine path or API path.
+
+        Reads ``structure_type``, ``expiry``, ``declared_max_loss_inr``,
+        ``is_defined_risk`` from the intent and ``underlying`` from
+        ``intent.view.underlying``. Returns the full :class:`Reservation`;
+        in ``enforce`` mode a refusal raises :class:`StructureNotAllowedError`
+        first (via :meth:`check_opening`), so a returned reservation always
+        means ``allowed`` or shadow-refused.
+        """
+        structure_type = str(getattr(intent, "structure_type", "") or "")
+        expiry = getattr(intent, "expiry", None)
+        declared = getattr(intent, "declared_max_loss_inr", None)
+        declared = float(declared) if declared is not None else None
+        defined = bool(getattr(intent, "is_defined_risk", True))
+        view = getattr(intent, "view", None)
+        underlying = str(getattr(view, "underlying", "") or "")
+
+        reservation = self.check_opening_reserve(
+            structure_type=structure_type,
+            underlying=underlying,
+            expiry=expiry,
+            declared_max_loss_inr=declared,
+            is_defined_risk=defined,
+        )
+        self.last_reservation = reservation
+        return reservation

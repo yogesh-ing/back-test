@@ -2695,12 +2695,59 @@ class RiskSessionStateRecord(Base):
     __table_args__ = (Index("ix_risk_session_state_date", "session_date"),)
 
 
+# ---------------------------------------------------------------------------
+# Option position quarantine (ADR-03 §2.3 / migration 021)
+# ---------------------------------------------------------------------------
+
+
+class OptionQuarantineRecord(Base):
+    """A position the venue reports that no structure explains.
+
+    Durable counterpart of :class:`backtest.options.quarantine.QuarantineItem`.
+    One row per (broker, symbol, state) episode; the reconciler writes here
+    and never adopts or auto-closes an unknown position. A human resolves it.
+    """
+
+    __tablename__ = "option_quarantine"
+
+    quarantine_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    broker: Mapped[str] = mapped_column(String(32), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    net_quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    source: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'timer'")
+    )
+    first_seen_utc: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    last_seen_utc: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    state: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'open'")
+    )
+    resolved_by: Mapped[Optional[str]] = mapped_column(String(64))
+    resolved_at_utc: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    note: Mapped[Optional[str]] = mapped_column(Text)
+
+    __table_args__ = (
+        Index("ix_option_quarantine_state_symbol", "state", "symbol"),
+        Index(
+            "ix_option_quarantine_open_episode", "broker", "symbol", "state"
+        ),
+    )
+
+    def __repr__(self) -> str:  # pragma: no cover - debug helper
+        return f"<OptionQuarantine {self.broker} {self.symbol} {self.net_quantity:+d}>"
+
+
 #: Tables owned by the Sprint D PostgreSQL Single-Source-of-Truth store.
 FORWARD_SSOT_TABLES = (
     RunnerInstanceRecord.__table__,
     OptionOpenStructureRecord.__table__,
     OptionOpenLegRecord.__table__,
     RiskSessionStateRecord.__table__,
+    OptionQuarantineRecord.__table__,
 )
 
 

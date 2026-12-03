@@ -2188,15 +2188,16 @@ class LiveChainProvider:
         ]
 
     def peer_l1(self, instrument_token: str) -> Optional[dict[str, Any]]:
-        """The second broker's L1 for this token, when a mirror is running.
+        """The first witness broker's L1 for this token, when any mirror is running.
 
-        Read-only, same rule as :meth:`ring_book`: it asks the shadow cross-broker
-        witness (:mod:`backtest.data.cross_broker_shadow`) what its socket holds,
+        Read-only: it asks the shadow cross-broker witnesses
+        (:mod:`backtest.data.cross_broker_shadow`) what their sockets hold,
         so a corroboration check can never spend an HTTP quote request, open a
         subscription, or reach a broker the book is not already mirrored onto.
-        ``None`` means "no second opinion" — no mirror for this underlying, the
-        token unmapped on the peer's terms, or the import unavailable — and the
-        caller abstains rather than refusing.
+        When multiple witnesses run (e.g. Dhan + mStock), the first one with a
+        non-None answer wins.  ``None`` means "no second opinion" — no mirror
+        for this underlying, the token unmapped on every peer's terms, or the
+        import unavailable — and the caller abstains rather than refusing.
         """
         contract = self._contracts.get(str(instrument_token))
         underlying = str(getattr(contract, "underlying", "") or "").upper()
@@ -2205,8 +2206,12 @@ class LiveChainProvider:
         try:
             from backtest.data import cross_broker_shadow
 
-            mirror = cross_broker_shadow.active().get(underlying)
-            return mirror.l1_for(str(instrument_token)) if mirror is not None else None
+            shadows = cross_broker_shadow.active_for(underlying)
+            for shadow in shadows.values():
+                l1 = shadow.l1_for(str(instrument_token))
+                if l1 is not None:
+                    return l1
+            return None
         except Exception:  # noqa: BLE001 — a missing witness must not break quoting
             logger.debug("peer_l1 lookup failed for %s", instrument_token, exc_info=True)
             return None

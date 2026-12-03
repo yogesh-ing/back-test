@@ -22,6 +22,7 @@ from typing import Any
 __all__ = [
     "RiskLimitsError",
     "RiskLimits",
+    "PortfolioBudget",
     "DEFAULT_RISK_LIMITS_PATH",
     "load_risk_limits",
 ]
@@ -47,7 +48,16 @@ _OVERLAP_KEYS = frozenset(
 )
 
 _TOP_LEVEL_KEYS = frozenset(
-    {"schema_version", "per_trade_max_loss_inr", "per_runner", "entitlement", "kill_switch"}
+    {
+        "schema_version",
+        "per_trade_max_loss_inr",
+        "per_runner",
+        # Cumulative budget (ADR-01). Judged across open structures, not per
+        # trade — a separate block precisely so the two can be reviewed apart.
+        "portfolio",
+        "entitlement",
+        "kill_switch",
+    }
 )
 
 _KNOWN_STRUCTURES = frozenset(
@@ -70,6 +80,72 @@ _KNOWN_STRUCTURES = frozenset(
 )
 
 
+#: Modes a portfolio budget may run in. ``off`` computes nothing,
+#: ``shadow`` computes and journals but refuses nothing, ``enforce`` refuses.
+#: The same three-mode ladder as the regime and chain-quality gates, for the
+#: same reason: a brand-new limit must be observed before it is trusted.
+_BUDGET_MODES = ("off", "shadow", "enforce")
+
+_PORTFOLIO_KEYS = frozenset(
+    {"mode", "max_loss_in_flight_inr", "max_structures_per_expiry", "pools"}
+)
+_POOL_KEYS = frozenset({"defined_risk_pct", "undefined_risk_pct"})
+
+
+@dataclass(frozen=True)
+class PortfolioBudget:
+    """Cumulative risk budget across open structures (ADR-01).
+
+    ``per_trade_max_loss_inr`` judges one opening. This judges all of them
+    together: the sum of ``declared max loss x lots`` over the open book,
+    charged to two separate pools so a capped condor and a naked strangle
+    cannot consume each other's room.
+
+    Values are absolute rupees on purpose: a budget that auto-inflates with
+    equity would silently grow before the drawdown data exists to justify it.
+    """
+
+    max_loss_in_flight_inr: float
+    max_structures_per_expiry: int
+    defined_risk_pct: float = 100.0
+    undefined_risk_pct: float = 40.0
+    mode: str = "shadow"
+
+    def __post_init__(self) -> None:
+        mode = str(self.mode or "").strip().lower()
+        if mode not in _BUDGET_MODES:
+            raise RiskLimitsError(
+                f"portfolio.mode must be one of {_BUDGET_MODES}, got {self.mode!r}"
+            )
+        object.__setattr__(self, "mode", mode)
+
+    @property
+    def enabled(self) -> bool:
+        """True when the budget is computed at all (``shadow`` or ``enforce``)."""
+        return self.mode != "off"
+
+    @property
+    def enforcing(self) -> bool:
+        """True when a breach actually refuses the opening."""
+        return self.mode == "enforce"
+
+    def pool_inr(self, *, is_defined_risk: bool) -> float:
+        """Rupee room in the pool this structure draws on."""
+        pct = self.defined_risk_pct if is_defined_risk else self.undefined_risk_pct
+        return float(self.max_loss_in_flight_inr) * float(pct) / 100.0
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "max_loss_in_flight_inr": self.max_loss_in_flight_inr,
+            "max_structures_per_expiry": self.max_structures_per_expiry,
+            "defined_risk_pct": self.defined_risk_pct,
+            "undefined_risk_pct": self.undefined_risk_pct,
+            "defined_pool_inr": self.pool_inr(is_defined_risk=True),
+            "undefined_pool_inr": self.pool_inr(is_defined_risk=False),
+        }
+
+
 class RiskLimitsError(ValueError):
     """The risk-limits file is unreadable, invalid, or overlapping. Fail closed."""
 
@@ -82,6 +158,9 @@ class RiskLimits:
     entitlement: dict[str, frozenset[str]]  # mode -> permitted structures
     kill_switch_engaged_on_boot: bool
     sha256: str  # of the file as loaded (stamped into spawn snapshots, §8)
+    #: Cumulative budget (ADR-01); ``None`` means the file declares none,
+    #: which is a legitimate state (nothing to enforce) rather than an error.
+    portfolio: PortfolioBudget | None = None
     schema_version: int = _SCHEMA_VERSION
 
     def permitted_structures(self, mode: str) -> frozenset[str]:
@@ -97,6 +176,85 @@ def _positive(value: Any, name: str) -> float:
     if number <= 0:
         raise RiskLimitsError(f"{name} must be > 0, got {value!r}")
     return number
+
+
+def _parse_portfolio(raw: Any) -> PortfolioBudget | None:
+    """Validate the optional ``portfolio:`` block (ADR-01 §2.2).
+
+    Absent means "no budget declared", which is a legitimate state: there is
+    nothing to enforce, so ``None`` is returned rather than a zeroed budget
+    that would refuse everything. Present-but-wrong fails closed.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise RiskLimitsError("portfolio must be a mapping")
+    unknown = set(raw) - _PORTFOLIO_KEYS
+    if unknown:
+        raise RiskLimitsError(f"unknown portfolio keys: {sorted(unknown)}")
+
+    if "max_loss_in_flight_inr" not in raw:
+        raise RiskLimitsError("portfolio requires max_loss_in_flight_inr")
+    in_flight = _positive(
+        raw["max_loss_in_flight_inr"], "portfolio.max_loss_in_flight_inr"
+    )
+
+    if "max_structures_per_expiry" not in raw:
+        raise RiskLimitsError("portfolio requires max_structures_per_expiry")
+    raw_per_expiry = raw["max_structures_per_expiry"]
+    try:
+        per_expiry = int(raw_per_expiry)
+    except (TypeError, ValueError) as exc:
+        raise RiskLimitsError(
+            f"portfolio.max_structures_per_expiry must be an integer, "
+            f"got {raw_per_expiry!r}"
+        ) from exc
+    if per_expiry < 1:
+        raise RiskLimitsError(
+            f"portfolio.max_structures_per_expiry must be >= 1, got {per_expiry}"
+        )
+
+    pools = raw.get("pools") or {}
+    if not isinstance(pools, dict):
+        raise RiskLimitsError("portfolio.pools must be a mapping")
+    unknown_pools = set(pools) - _POOL_KEYS
+    if unknown_pools:
+        raise RiskLimitsError(f"unknown portfolio.pools keys: {sorted(unknown_pools)}")
+
+    def _pct(value: Any, name: str) -> float:
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            raise RiskLimitsError(f"{name} must be a number, got {value!r}") from exc
+        if number <= 0 or number > 100:
+            raise RiskLimitsError(f"{name} must be in (0, 100], got {value!r}")
+        return number
+
+    raw_mode = raw.get("mode", "shadow")
+    if isinstance(raw_mode, bool):
+        # YAML 1.1 parses a bare ``off`` as boolean false (and ``on`` as true).
+        # ``false`` means off; ``true`` is refused rather than read as "on",
+        # because there is no mode called on and a silent widening of a risk
+        # limit is the one direction this loader must never take by accident.
+        if raw_mode is False:
+            raw_mode = "off"
+        else:
+            raise RiskLimitsError(
+                "portfolio.mode parsed as boolean true — YAML reads a bare `on` "
+                "as true; quote the value (mode: \"enforce\")"
+            )
+
+    return PortfolioBudget(
+        max_loss_in_flight_inr=in_flight,
+        max_structures_per_expiry=per_expiry,
+        defined_risk_pct=_pct(
+            pools.get("defined_risk_pct", 100.0), "portfolio.pools.defined_risk_pct"
+        ),
+        undefined_risk_pct=_pct(
+            pools.get("undefined_risk_pct", 40.0), "portfolio.pools.undefined_risk_pct"
+        ),
+        mode=str(raw_mode),
+    )
 
 
 def load_risk_limits(path: str | Path | None = None) -> RiskLimits:
@@ -165,6 +323,8 @@ def load_risk_limits(path: str | Path | None = None) -> RiskLimits:
             )
         entitlement[str(mode).strip().lower()] = names
 
+    portfolio = _parse_portfolio(data.get("portfolio"))
+
     kill = data.get("kill_switch") or {}
     if not isinstance(kill, dict) or set(kill) - {"engaged_on_boot"}:
         raise RiskLimitsError("kill_switch may only set engaged_on_boot")
@@ -176,4 +336,5 @@ def load_risk_limits(path: str | Path | None = None) -> RiskLimits:
         entitlement=entitlement,
         kill_switch_engaged_on_boot=bool(kill.get("engaged_on_boot", False)),
         sha256=hashlib.sha256(raw_bytes).hexdigest(),
+        portfolio=portfolio,
     )

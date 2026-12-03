@@ -52,6 +52,12 @@ class OptionStructure(ABC):
     description: str = ""
     min_legs: int = 1
     max_legs: int = 1
+    #: Whether the loss is capped **by construction** (bought wings, long
+    #: premium) rather than by a stop in the ExitPlan. It travels on the intent
+    #: and is charged to its own risk pool (ADR-01), so every builder must
+    #: declare it — default ``True`` for single-leg/long-premium structures,
+    #: overridden by the naked short-premium builders.
+    is_defined_risk: bool = True
 
     @abstractmethod
     def build(
@@ -233,6 +239,7 @@ class LongCall(OptionStructure):
             legs=(leg,),
             expiry=expiry,
             strategy_name=strategy_name,
+            is_defined_risk=self.is_defined_risk,
             metadata={
                 "strike": str(strike),
                 "option_type": "CE",
@@ -246,6 +253,7 @@ class LongCall(OptionStructure):
 # ---------------------------------------------------------------------------
 # Long Put
 # ---------------------------------------------------------------------------
+
 
 class LongPut(OptionStructure):
     """Buy a put option — bearish directional trade.
@@ -285,6 +293,7 @@ class LongPut(OptionStructure):
             legs=(leg,),
             expiry=expiry,
             strategy_name=strategy_name,
+            is_defined_risk=self.is_defined_risk,
             metadata={
                 "strike": str(strike),
                 "option_type": "PE",
@@ -343,6 +352,7 @@ class BullCallSpread(OptionStructure):
             legs=(long_leg, short_leg),
             expiry=expiry,
             strategy_name=strategy_name,
+            is_defined_risk=self.is_defined_risk,
             metadata={
                 "long_strike": str(long_strike),
                 "short_strike": str(short_strike),
@@ -407,6 +417,7 @@ class BearPutSpread(OptionStructure):
             legs=(long_leg, short_leg),
             expiry=expiry,
             strategy_name=strategy_name,
+            is_defined_risk=self.is_defined_risk,
             metadata={
                 "long_strike": str(long_strike),
                 "short_strike": str(short_strike),
@@ -438,6 +449,8 @@ class ShortStrangle(OptionStructure):
     Maximum gain: net premium received. Maximum loss: unlimited.
     """
 
+    is_defined_risk = False
+
     name = "strangle"
     description = (
         "Short strangle — sell OTM call above spot and OTM put below "
@@ -459,9 +472,9 @@ class ShortStrangle(OptionStructure):
     ) -> TradeIntent:
         """Build the 2-leg credit strangle.
 
-        ``chain`` accepts both shapes: the flat ``{strike: contract}``
-        (single-side chains — contract used as-is) and the two-sided nested
-        ``{strike: {"CE": c, "PE": c}}`` (the bridge's BOTH path). Selects
+        ``chain`` accepts both shapes: the flat {strike: contract}
+        (single-side chains - contract used as-is) and the two-sided nested
+        {strike: {"CE": c, "PE": c}} (the bridge's BOTH path). Selects
         its own strikes from the chain keys + spot, ignoring the generic
         selector's output (ATM-plus-neighbour is wrong for a strangle).
         """
@@ -507,6 +520,7 @@ class ShortStrangle(OptionStructure):
             legs=(call_leg, put_leg),
             expiry=expiry,
             strategy_name=strategy_name,
+            is_defined_risk=self.is_defined_risk,
             metadata={
                 "call_strike": str(call_strike),
                 "put_strike": str(put_strike),
@@ -596,6 +610,7 @@ class _StraddleBase(OptionStructure):
             legs=(call_leg, put_leg),
             expiry=expiry,
             strategy_name=strategy_name,
+            is_defined_risk=self.is_defined_risk,
             metadata={
                 "strike": str(atm_strike),
                 "call_strike": str(atm_strike),
@@ -980,6 +995,7 @@ class MultiLegStructure(OptionStructure):
             legs=tuple(leg for _, leg in priced),
             expiry=expiry,
             strategy_name=strategy_name,
+            is_defined_risk=self.is_defined_risk,
             metadata={
                 "option_type": "BOTH",
                 "structure": self.name,

@@ -430,8 +430,9 @@ def default_backtest_source() -> str:
 
 def default_broker_source() -> str:
     """The source a *trading* path (runner, forward run, live papertrade) gets
-    when nothing names one — the broker feed, never an unnamed synthetic one."""
-    return _first_enabled(("synthetic", "mstock", "dhan", "upstox"))
+    when nothing names one — the primary broker feed (Upstox), never an unnamed
+    synthetic one.  Dhan and mStock run as shadow witnesses, not primaries."""
+    return _first_enabled(("synthetic", "upstox", "mstock", "dhan"))
 
 
 #: The operator's spawn-time switch (§7 Q3): when ``config.source`` is unset,

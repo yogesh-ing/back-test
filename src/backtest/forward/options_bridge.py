@@ -295,6 +295,7 @@ class OptionsBridge:
         risk_gate: Optional[PreTradeRiskGate] = None,
         on_halt: Optional[Any] = None,
         timeframe: Optional[str] = None,
+        account_book: Any = None,
     ) -> None:
         # Phase 4 (Plan v2.1 Phase 4): strict mode is unconditional. The
         # legacy v1 path (default-expression merge, cross-direction and
@@ -306,6 +307,7 @@ class OptionsBridge:
         self.mode: str = str(mode or "paper").strip().lower()
         self.on_halt = on_halt
         self.risk_gate: Optional[PreTradeRiskGate] = None
+        self.account_book = account_book
         self._strict_rules: dict[Direction, Any] = {}
         self._active_rule: Any = None
         self._halted_codes: set[str] = set()
@@ -377,6 +379,13 @@ class OptionsBridge:
             allowed_structures=self.allowed_structures,
             fee_calculator=fee_calculator,
         )
+        # Attach the book to the risk gate so the cumulative budget can see
+        # open structures. An explicit account_book wins; otherwise the
+        # bridge's own option_broker is the book source.
+        if self.account_book is not None:
+            self.risk_gate.attach_book(self.account_book)
+        elif self.option_broker is not None:
+            self.risk_gate.attach_book(self.option_broker.get_open_structures)
         # Policy-gated feed construction (2026-09-30). This used to answer
         # ``quote_provider=None`` with a fresh Black-Scholes book AND attach a
         # generated chain to ANY provider that lacked a generator surface —
@@ -757,6 +766,11 @@ class OptionsBridge:
         self._active_rule = rule
         try:
             assert self.risk_gate is not None
+            declared = self.expression.get("declared_max_loss_inr")
+            if declared is None:
+                declared = (self.expression.get("exit") or {}).get("max_loss_inr")
+            declared = float(declared) if declared is not None else None
+            defined = bool(self.expression.get("is_defined_risk", True))
             self.risk_gate.check_opening(
                 rule.structure,
                 quantity=int(intent.get("quantity", 1) or 1),
@@ -765,6 +779,9 @@ class OptionsBridge:
                     if self._strict_exit_plan.max_loss_inr is not None
                     else None
                 ),
+                declared_max_loss_inr=declared,
+                is_defined_risk=defined,
+                underlying=str(getattr(view, "underlying", "") or ""),
             )
             blocked = self._entry_dte_block()
             if blocked is not None:
@@ -2915,7 +2932,7 @@ class OptionsBridge:
             intent = self._scale_intent(intent, quantity)
 
         self._validate_entry_intent(intent)
-        self._gate_check_at_entry(intent, structure_type)
+        intent = self._gate_check_at_entry(intent, structure_type)
 
         # Decision first, fill second: the journal must show a halt between the
         # two if the process dies, and both events share the decision's key so
@@ -3062,7 +3079,7 @@ class OptionsBridge:
                         "carries no lot size — refusing to guess one",
                     )
 
-    def _gate_check_at_entry(self, intent: Any, structure_type: str) -> None:
+    def _gate_check_at_entry(self, intent: Any, structure_type: str) -> Any:
         """Wire the dormant Layer-1 ceilings at entry (Phase 1 flag disposition).
 
         Pre-trade, from live quotes: ``order_value_inr`` = gross premium
@@ -3133,13 +3150,39 @@ class OptionsBridge:
                 )
         else:
             worst = float(max(net, Decimal("0")))
+        # Declared max loss / defined-risk flag from the intent. For BUY-only
+        # structures the worst case IS the premium paid, so declare it rather
+        # than refuse as unattributed.
+        declared = getattr(intent, "declared_max_loss_inr", None)
+        if declared is None:
+            declared = (self.expression.get("exit") or {}).get("max_loss_inr")
+        if declared is None and not has_sell:
+            declared = float(gross_buy)
+        if declared is not None:
+            declared = float(declared)
+        defined = bool(getattr(intent, "is_defined_risk", True))
+        # Carry the declared risk onto the intent so execute_structure stamps it
+        # onto the booked StructurePosition — otherwise the book forgets it and
+        # the cumulative budget can never see what each open structure reserves.
+        from dataclasses import replace as _dc_replace
+
+        intent = _dc_replace(
+            intent,
+            declared_max_loss_inr=declared,
+            is_defined_risk=defined,
+        )
         self.risk_gate.check_opening(
             structure_type,
             quantity=int(self.expression.get("quantity", 1) or 1),
             worst_case_loss_inr=worst,
             order_value_inr=float(gross_buy),
+            declared_max_loss_inr=declared,
+            is_defined_risk=defined,
+            underlying=str(getattr(intent.view, "underlying", "") or ""),
+            expiry=intent.expiry,
         )
         self._check_take_profit_fee_floor(intent, leg_quotes, net)
+        return intent
 
     def _check_take_profit_fee_floor(
         self,
@@ -3818,6 +3861,8 @@ class OptionsBridge:
             )
             for leg in intent.legs
         )
+        declared = getattr(intent, "declared_max_loss_inr", None)
+        defined = bool(getattr(intent, "is_defined_risk", True))
         return TradeIntent(
             view=intent.view,
             structure_type=intent.structure_type,
@@ -3825,6 +3870,8 @@ class OptionsBridge:
             expiry=intent.expiry,
             strategy_name=intent.strategy_name,
             metadata=intent.metadata,
+            declared_max_loss_inr=declared,
+            is_defined_risk=defined,
         )
 
 
